@@ -1,13 +1,21 @@
 ---
 name: foundationpose-troubleshooting
 description: Diagnose registration errors, tracking drift, input/calibration problems, or numerical differences in foundation-pose-inference-library. Inspect point clouds and posed CAD, construct RGB-derived pseudo references when GT is missing, and collect controlled RGB-D replays and optional CUDA traces.
+license: Apache-2.0
+metadata:
+  author: Zheng Wang <zhengwang@nvidia.com>
 ---
 
 # FoundationPose troubleshooting
 
-Use this skill in a `foundation-pose-inference-library` checkout. Resolve paths
-from that checkout and this skill directory. Check the current source before
-relying on implementation details.
+Use this skill to troubleshoot `foundation-pose-inference-library`. For source
+inspection, replay, or instrumentation, locate the user's checkout or clone
+https://github.com/nvidia-isaac/foundation-pose-inference-library at the revision
+under investigation. Resolve helper paths from this installed skill directory,
+which may be outside the checkout. Pass `--repo /path/to/checkout` to replay and
+patch helpers when needed. Check the current source before relying on
+implementation details. Input/pose measurements and diagnostic advice can run
+without the library, CUDA, model weights, or a checkout.
 
 Keep this public skill and its examples generic. Store private dataset names,
 paths, case identifiers, results, and evidence links only in a separate local
@@ -63,7 +71,11 @@ examples; derived images and tensors can reveal private geometry too.
 
 ## Helpers
 
-From the repository root, set `SKILL=.agents/skills/foundationpose-troubleshooting`:
+In a source checkout, set `SKILL=skills/foundationpose-troubleshooting` from the
+repository root. For a catalog installation, set `SKILL` to the absolute path
+of this installed skill directory instead. NumPy is sufficient for numeric
+measurements; install all CPU helper dependencies with
+`python3 -m pip install -r "$SKILL/scripts/requirements.txt"` when needed.
 
 ```bash
 python3 "$SKILL/scripts/numeric.py" inspect /path/to/frame.npz
@@ -91,3 +103,9 @@ patch, refuses unrecognized source anchors, and does not edit the checkout. Appl
 and rebuild when intermediate capture is needed. Disable CUDA graph capture for
 these synchronous dumps, keep the capture short, and measure performance in a
 separate uninstrumented run.
+
+## Evaluation
+
+See [evaluation guidance](evals/EVAL.md) for the CPU smoke dataset, expected
+behavior, and the separate GPU replay evaluation. Generated skill cards,
+benchmarks, and signatures come from NVSkills CI after validation.

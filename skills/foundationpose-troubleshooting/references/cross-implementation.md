@@ -13,7 +13,7 @@ separate experiments.
 - Both fail: investigate shared inputs, mesh, initialization, refinement/scoring,
   symmetry, and weak observable cues.
 - Saved replays pass but the live application fails: check capture fidelity,
-  synchronization, drops, reset history, handle ownership, and downstream transforms.
+  synchronization, drops, tracking reinitialization events, handle ownership, and downstream transforms.
 
 ## NVlabs saved-input replay
 

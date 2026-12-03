@@ -105,6 +105,17 @@ scripts/download_bop_ycbv.sh       # BOP YCB-V dataset into $FP_DATA_DIR
 See [`example/`](example/) for all available examples, including synthetic mode
 (no dataset required) and multi-object registration.
 
+## Agent skill
+
+The [FoundationPose troubleshooting skill](skills/foundationpose-troubleshooting/SKILL.md)
+helps diagnose registration errors, tracking drift, RGB-D input problems, and
+numerical differences. It includes CPU analysis and visualization helpers plus
+optional GPU replay tools. The canonical source is `skills/`;
+`.agents/skills` is a symlink for local agent discovery.
+
+See [skill validation and publication](doc/SKILLS.md) for dependencies,
+evaluations, and the NVSkills CI workflow.
+
 ## Performance at a Glance
 
 Built-in CUDA rasterizer, FP16 precision, BOP YCB-V (4,123 targets), RTX PRO 6000 Blackwell:

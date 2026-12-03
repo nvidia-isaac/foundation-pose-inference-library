@@ -4,7 +4,7 @@
 
 Capture the exact arrays presented to `RgbdFrame` / `fp_image_view_t`, output pose,
 object/frame IDs, individual sensor timestamps, registration/tracking action, and
-reset history. Include a failing case and a successful control, application error
+tracking reinitialization events. Include a failing case and a successful control, application error
 tolerances, and an independent reference pose with uncertainty if available.
 Repeat with fixed inputs before evaluating small numerical changes.
 
