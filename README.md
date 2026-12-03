@@ -136,6 +136,17 @@ Lowering the workspace size on lower-memory GPUs (e.g. 8 GB–16 GB cards or emb
 - In testing, building an engine with the default batch size of **252 requires at least ~6.1 GB** of builder workspace.
 - To successfully compile RefineNet under constrained workspace limits (e.g. 2–4 GB), pair the reduced workspace with a smaller micro-batch size (such as 42, 63, or 126). Note that ScoreNet always builds and runs at full batch.
 
+## Agent skill
+
+The [FoundationPose troubleshooting skill](skills/foundationpose-troubleshooting/SKILL.md)
+helps diagnose registration errors, tracking drift, RGB-D input problems, and
+numerical differences. It includes CPU analysis and visualization helpers plus
+optional GPU replay tools. The canonical source is `skills/`;
+`.agents/skills` is a symlink for local agent discovery.
+
+See [skill validation and publication](doc/SKILLS.md) for dependencies,
+evaluations, and the NVSkills CI workflow.
+
 ## Performance at a Glance
 
 Built-in CUDA rasterizer, FP16 precision, BOP YCB-V (4,123 targets), RTX PRO 6000 Blackwell:

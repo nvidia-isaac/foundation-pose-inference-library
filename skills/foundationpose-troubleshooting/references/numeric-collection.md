@@ -3,7 +3,7 @@
 Commands below run from the library repository root:
 
 ```bash
-SKILL=.agents/skills/foundationpose-troubleshooting
+SKILL=skills/foundationpose-troubleshooting
 ```
 
 ## Save exact API inputs
@@ -105,7 +105,7 @@ For a built `fp-bench` container with data under the repo's mounted `data/`:
 
 ```bash
 ./run_dev.sh run --rm --entrypoint /opt/bench/bin/python bench \
-  .agents/skills/foundationpose-troubleshooting/scripts/replay_capture.py \
+  skills/foundationpose-troubleshooting/scripts/replay_capture.py \
   --manifest /work/data/case/manifest.json --output /work/data/case/run_tf32 \
   --cad /work/data/case/part.obj --mesh-unit-scale 1.0 --repeat 3
 ```

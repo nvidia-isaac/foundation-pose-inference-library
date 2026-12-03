@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
 // Standalone TensorRT 10 / CUDA replay for FP32 NPY network tensors; no CAD.
 #include <NvInfer.h>
 #include <cuda_runtime_api.h>

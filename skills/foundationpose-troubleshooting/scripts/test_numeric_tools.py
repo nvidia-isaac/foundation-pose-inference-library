@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 """CPU regression checks; no CAD, CUDA context, or model weights required."""
 
 import json
@@ -12,7 +14,7 @@ import unittest
 import numpy as np
 
 from make_trace_patch import instrument, make_patch
-from numeric import compare_arrays, inspect_frame, load_frame, pose_error, validate_frame, write_json
+from numeric import default_repo, compare_arrays, inspect_frame, load_frame, pose_error, validate_frame, write_json
 from replay_capture import read_manifest, run_sequence
 
 
@@ -156,7 +158,7 @@ class Replay(unittest.TestCase):
 
 class Instrumentation(unittest.TestCase):
     def test_patch_applies_and_source_drift_fails(self):
-        repo = Path(__file__).resolve().parents[4]
+        repo = default_repo()
         source = repo / "src/foundation_pose.cpp"
         if not source.exists():
             self.skipTest("run from a library checkout to check patch compatibility")
