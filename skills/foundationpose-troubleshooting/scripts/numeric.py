@@ -146,11 +146,19 @@ def compare_arrays(a, b, atol=1e-6, rtol=1e-5):
     result = {"a": statistics(a), "b": statistics(b), "atol": atol, "rtol": rtol}
     if a.shape != b.shape:
         return {**result, "passes": False, "reason": "shape mismatch"}
-    a, b = a.astype(np.float64), b.astype(np.float64)
-    finite = np.isfinite(a) & np.isfinite(b)
-    delta = a[finite] - b[finite]
-    result.update(finite_pairs=int(finite.sum()),
-                  passes=bool(finite.all() and np.allclose(a, b, atol=atol, rtol=rtol)))
+    if a.dtype.kind in 'iu' and b.dtype.kind in 'iu':
+        # Python integers preserve low bits and avoid signed/unsigned overflow.
+        a_exact, b_exact = a.astype(object), b.astype(object)
+        exact_delta = a_exact - b_exact
+        result.update(finite_pairs=a.size,
+                      passes=bool(np.all(np.abs(exact_delta) <= atol + rtol * np.abs(b_exact))))
+        delta = np.asarray(exact_delta, dtype=np.float64)
+    else:
+        a, b = a.astype(np.float64), b.astype(np.float64)
+        finite = np.isfinite(a) & np.isfinite(b)
+        delta = a[finite] - b[finite]
+        result.update(finite_pairs=int(finite.sum()),
+                      passes=bool(finite.all() and np.allclose(a, b, atol=atol, rtol=rtol)))
     if delta.size:
         result.update(max_abs=float(np.max(np.abs(delta))),
                       mean_abs=float(np.mean(np.abs(delta))),

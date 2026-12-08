@@ -22,8 +22,11 @@ from pathlib import Path
 
 # rgb, depth_m, K, mask are the exact host arrays passed to the API.
 # For device input, synchronize the producer and copy to host for this capture.
+arrays = dict(rgb=rgb, depth_m=depth_m, K=K)
+if mask is not None:
+    arrays['mask'] = mask
 with Path("frame_000000.npz").open("xb") as output:
-    np.savez_compressed(output, rgb=rgb, depth_m=depth_m, K=K, mask=mask)
+    np.savez_compressed(output, **arrays)
 ```
 
 Use explicit manifest order; filenames and lexicographic ordering do not define
@@ -69,6 +72,9 @@ poses in the same original mesh frame and meters. It rejects malformed SE(3) and
 does not resolve symmetry. `compare` accepts aligned real-valued NPY or text arrays,
 reports max/mean absolute difference and RMSE, and returns 1 for shape mismatch,
 nonfinite values, or differences outside tolerance; usage/I/O errors return 2.
+For two integer arrays, differences are computed before conversion to floating
+point, preserving unit differences even beyond 2**53. Tolerances still apply;
+use `--atol 0 --rtol 0` to require exact integer equality.
 It does not infer candidate correspondences. Same-shaped arrays can still refer
 to different candidates, frames, units, or preprocessing.
 
@@ -165,7 +171,9 @@ about 295 MiB per pair and 1.73 GiB for five refinement iterations plus scoring,
 before depth/XYZ and other arrays. Start with one frame and available disk space.
 
 Each call creates a fresh `<register|track>_<pid>_<counter>/` directory. Counter is
-process-wide across calls and threads; serial replay maps counters to manifest
+process-wide across calls and threads. New trace directories and newly created
+root components are owner-only; an existing root keeps its permissions. Serial
+replay maps counters to manifest
 order across repeats. For concurrent applications, add the app's object/frame IDs
 at the call site; numeric order alone cannot associate calls with object handles.
 Only directories with a `complete` file represent completed captures.
@@ -187,6 +195,11 @@ python3 "$SKILL/scripts/replay_network.py" --trace /path/to/register_pid_counter
 ```
 
 The helper saves outputs and numeric comparisons against captured raw outputs.
+For custom refinement tensor names, pass `--refine-translation-output-name NAME`
+and `--refine-rotation-output-name NAME` matching the captured `RuntimeOptions`
+(defaults: `trans` and `rot`). Output shapes must match the captured layout after
+removing singleton axes: e.g. N×1 scores can match N, but 3×N refinement outputs
+cannot match N×3 merely because their element counts agree.
 A passing replay establishes that these network tensors/engine reproduce the
 saved network outputs; it does not validate the pose, upstream crop, or GT.
 

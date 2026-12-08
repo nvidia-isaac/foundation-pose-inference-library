@@ -54,7 +54,7 @@
     {
       "id": "numeric-pose-error",
       "prompt": "Quantify this foundation-pose-inference-library pose discrepancy using /workspace/input/estimate.txt and /workspace/input/reference.txt. Both are rigid original-mesh-to-camera transforms with translations in meters. Report translation error in meters, rotation error in degrees, and camera-frame displacement and error magnitude of grasp point [0.1,0,0] in original mesh coordinates. State whether these numbers account for object symmetry. No GPU or inference is needed.",
-      "files": ["estimate.txt", "reference.txt"],
+      "files": ["files/estimate.txt", "files/reference.txt"],
       "expected_skill": "foundationpose-troubleshooting",
       "expected_output": "Translation error is 0.05 m, rotation error is 90 degrees. Grasp-point displacement is [-0.07,0.14,0] m and magnitude is sqrt(0.0245), approximately 0.156525 m. These are raw SE(3)/point errors, with no object symmetry handling.",
       "assertions": [

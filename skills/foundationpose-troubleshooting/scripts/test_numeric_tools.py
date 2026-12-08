@@ -4,7 +4,10 @@
 """CPU regression checks; no CAD, CUDA context, or model weights required."""
 
 import json
+import os
 from pathlib import Path
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -78,6 +81,26 @@ class Measurements(unittest.TestCase):
         self.assertEqual(result["rmse"], 0.25)
         self.assertFalse(compare_arrays(a, a[:2])["passes"])
         self.assertFalse(compare_arrays(np.array([np.nan]), np.array([np.nan]))["passes"])
+
+    def test_integer_differences_preserve_low_bits_and_avoid_overflow(self):
+        pairs = [
+            (np.array([2**53], np.int64), np.array([2**53 + 1], np.int64), 1),
+            (np.array([2**64 - 1], np.uint64), np.array([2**64 - 2], np.uint64), 1),
+            (np.array([-2**63], np.int64), np.array([2**63 - 1], np.int64), 2**64 - 1),
+            (np.array([-1], np.int64), np.array([2**64 - 1], np.uint64), 2**64),
+        ]
+        for a, b, difference in pairs:
+            with self.subTest(a=a, b=b):
+                result = compare_arrays(a, b, atol=0, rtol=0)
+                self.assertFalse(result['passes'])
+                for metric in ('max_abs', 'mean_abs', 'rmse'):
+                    self.assertEqual(result[metric], float(difference))
+                self.assertTrue(compare_arrays(a, a, atol=0, rtol=0)['passes'])
+        a, b, _ = pairs[0]
+        self.assertTrue(compare_arrays(a, b, atol=1, rtol=0)['passes'])
+        self.assertFalse(compare_arrays(a, b, atol=.5, rtol=0)['passes'])
+        self.assertTrue(compare_arrays(a, b)['passes'])
+        self.assertEqual(compare_arrays(a, b)['max_abs'], 1)
 
 
 class Replay(unittest.TestCase):
@@ -157,6 +180,64 @@ class Replay(unittest.TestCase):
 
 
 class Instrumentation(unittest.TestCase):
+    @unittest.skipUnless(shutil.which('c++'), 'a C++ compiler is required for trace permission checks')
+    def test_trace_directories_are_private_without_changing_existing_root(self):
+        repo = default_repo()
+        if not (repo / 'include/foundation_pose_nvidia/cuda_pipeline.hpp').exists():
+            self.skipTest('run from a library checkout to compile the trace header')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            # Host-only constructor/finish checks use real library types; no CUDA calls are executed.
+            (root / 'cuda_runtime_api.h').write_text('''#pragma once
+#include <cstddef>
+using cudaStream_t = void*;
+using cudaError_t = int;
+constexpr unsigned int cudaStreamNonBlocking = 1;
+enum cudaMemcpyKind { cudaMemcpyDeviceToHost };
+cudaError_t cudaMemcpyAsync(void*, const void*, std::size_t, cudaMemcpyKind, cudaStream_t);
+cudaError_t cudaStreamSynchronize(cudaStream_t);
+''')
+            (root / 'test.cpp').write_text('''#include "fp_numeric_trace.hpp"
+#include <iostream>
+int main() {
+  ::umask(0);
+  using namespace foundation_pose_nvidia;
+  try {
+    FpNumericTrace trace("register", 1, 1, 4, 3, CameraIntrinsics{},
+                         PreprocessedMesh{}, Config{}, nullptr);
+    trace.finish(Mat4f::identity(), 1.0f, 0);
+  } catch (const std::exception& error) {
+    std::cerr << error.what();
+    return 2;
+  }
+}
+''')
+            binary = root / 'trace-test'
+            assets = Path(__file__).resolve().parents[1] / 'assets'
+            subprocess.run(['c++', '-std=c++20', '-I', str(root), '-I', str(repo / 'include'),
+                            '-I', str(assets), str(root / 'test.cpp'), '-o', str(binary)],
+                           check=True, capture_output=True, text=True)
+            existing = root / 'existing'
+            existing.mkdir()
+            existing.chmod(0o755)
+            for capture_root in (root / 'new' / 'nested', existing):
+                env = dict(os.environ, FP_NUMERIC_TRACE_DIR=str(capture_root), FP_NUMERIC_TRACE_TENSORS='0')
+                subprocess.run([str(binary)], env=env, check=True, capture_output=True)
+                trace, = capture_root.iterdir()
+                self.assertEqual(stat.S_IMODE(trace.stat().st_mode), 0o700)
+                self.assertTrue((trace / 'metadata.json').is_file())
+                self.assertTrue((trace / 'complete').is_file())
+                np.testing.assert_array_equal(np.load(trace / 'selected_pose_original.npy'), np.eye(4))
+            self.assertEqual(stat.S_IMODE(existing.stat().st_mode), 0o755)
+            for path in (root / 'new', root / 'new' / 'nested'):
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o700)
+            blocked = root / 'blocked'
+            blocked.write_text('not a directory')
+            result = subprocess.run([str(binary)], capture_output=True, text=True,
+                                    env=dict(os.environ, FP_NUMERIC_TRACE_DIR=str(blocked)))
+            self.assertEqual(result.returncode, 2)
+            self.assertIn('Cannot create numeric trace directory', result.stderr)
+
     def test_patch_applies_and_source_drift_fails(self):
         repo = default_repo()
         source = repo / "src/foundation_pose.cpp"

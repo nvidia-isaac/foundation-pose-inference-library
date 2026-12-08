@@ -3,12 +3,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Synthetic geometry/reference/intervention checks; no captured investigation data."""
 import importlib.util
+import base64
 import json
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from html.parser import HTMLParser
 import cv2
 import numpy as np
@@ -147,9 +149,10 @@ class VisualTools(unittest.TestCase):
     def test_viewer_is_offline_and_exports_full_mesh(self):
         from build_3d_viewer import build
         class Scripts(HTMLParser):
-            def __init__(self): super().__init__(); self.external = []
+            def __init__(self): super().__init__(); self.external = []; self.images = []
             def handle_starttag(self, tag, attrs):
                 if tag == 'script' and dict(attrs).get('src'): self.external.append(dict(attrs)['src'])
+                if tag == 'img': self.images.append(dict(attrs)['src'])
         frame = synthetic_frame(); v, f, pose = synthetic_mesh()
         ref = dict(pose=pose, depth_m=render_depth(v, f, pose, frame['K'], (72, 96)), reference_kind='rgb-derived')
         with tempfile.TemporaryDirectory() as td:
@@ -157,10 +160,40 @@ class VisualTools(unittest.TestCase):
             summary = build(frame, pose, v, f, out, ref)
             parser = Scripts(); parser.feed((out / 'index.html').read_text())
             self.assertEqual(parser.external, [])
+            self.assertEqual(summary['warnings'], [])
+            image = np.frombuffer(base64.b64decode(parser.images[0].split(',', 1)[1]), np.uint8)
+            overlay = cv2.imdecode(image, cv2.IMREAD_COLOR)
+            self.assertTrue(np.any(overlay != cv2.cvtColor(frame['rgb'], cv2.COLOR_RGB2BGR)))
             self.assertEqual(summary['mesh_triangles'], len(f))
             exported, triangles = load_mesh(out / 'observed_cad.ply', 1)
             np.testing.assert_allclose(exported, transform(v, pose), atol=1e-7)
             np.testing.assert_array_equal(triangles, f)
+
+    @unittest.skipUnless(importlib.util.find_spec('plotly'), 'Plotly is required for viewer generation')
+    def test_viewer_preserves_near_plane_cad_with_warning(self):
+        from build_3d_viewer import build
+        frame = synthetic_frame(); v, f, _ = synthetic_mesh()
+        for z in (0, -1):
+            pose = np.eye(4)
+            pose[2, 3] = z
+            with self.subTest(z=z), tempfile.TemporaryDirectory() as td:
+                out = Path(td) / 'viewer'
+                summary = build(frame, pose, v, f, out)
+                self.assertIn('near plane', summary['warnings'][0])
+                self.assertIn('RGB silhouette omitted', (out / 'index.html').read_text())
+                self.assertEqual(json.loads((out / 'inspection.json').read_text())['warnings'], summary['warnings'])
+                exported, triangles = load_mesh(out / 'observed_cad.ply', 1)
+                np.testing.assert_allclose(exported, transform(v, pose), atol=1e-7)
+                np.testing.assert_array_equal(triangles, f)
+                self.assertTrue((out / 'observed_cloud.ply').is_file())
+
+    @unittest.skipUnless(importlib.util.find_spec('plotly'), 'Plotly is required for viewer generation')
+    def test_viewer_does_not_suppress_other_render_errors(self):
+        from build_3d_viewer import build
+        frame = synthetic_frame(); v, f, pose = synthetic_mesh()
+        with tempfile.TemporaryDirectory() as td, patch('build_3d_viewer.render_depth', side_effect=ValueError('bad renderer input')):
+            with self.assertRaisesRegex(ValueError, 'bad renderer input'):
+                build(frame, pose, v, f, Path(td) / 'viewer')
 
 
 if __name__ == '__main__': unittest.main(verbosity=2)

@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <bit>
+#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -14,7 +15,9 @@
 #include <limits>
 #include <sstream>
 #include <string>
+#include <system_error>
 #include <vector>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "foundation_pose_nvidia/cuda_pipeline.hpp"
@@ -35,12 +38,12 @@ class FpNumericTrace {
       }
       const char* tensors = std::getenv("FP_NUMERIC_TRACE_TENSORS");
       tensors_ = tensors && std::string(tensors) == "1";
-      std::filesystem::create_directories(root);
+      createPrivateDirectories(root);
       do {
         directory_ = std::filesystem::path(root) /
             (std::string(phase) + "_" + std::to_string(getpid()) + "_" +
              std::to_string(counter_.fetch_add(1)));
-      } while (!std::filesystem::create_directory(directory_));
+      } while (!createPrivateDirectory(directory_));
       std::ofstream info(directory_ / "metadata.json");
       info << std::setprecision(std::numeric_limits<float>::max_digits10);
       info << "{\"schema_version\":1,\"phase\":\"" << phase << "\",\"batch\":" << batch
@@ -153,6 +156,21 @@ class FpNumericTrace {
   }
 
  private:
+  static bool createPrivateDirectory(const std::filesystem::path& path) {
+    // Restrict access at creation, before any trace data can be written.
+    if (::mkdir(path.c_str(), S_IRWXU) == 0) return true;
+    const std::error_code error(errno, std::generic_category());
+    if (error.value() == EEXIST && std::filesystem::is_directory(path)) return false;
+    throw std::filesystem::filesystem_error("Cannot create numeric trace directory", path, error);
+  }
+
+  static void createPrivateDirectories(const std::filesystem::path& path) {
+    // Existing roots retain their permissions; all new components are private.
+    if (path.empty() || std::filesystem::is_directory(path)) return;
+    createPrivateDirectories(path.parent_path());
+    createPrivateDirectory(path);
+  }
+
   inline static std::atomic<unsigned long long> counter_{0};
   inline static thread_local FpNumericTrace* current_ = nullptr;
   std::filesystem::path directory_;

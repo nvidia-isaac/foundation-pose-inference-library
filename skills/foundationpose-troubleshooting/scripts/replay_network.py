@@ -16,6 +16,10 @@ def main():
     p.add_argument('--runner', type=Path, required=True, help='compiled assets/replay_network.cpp executable')
     p.add_argument('--engine', type=Path, required=True, help='trusted local engine from the captured run')
     p.add_argument('--output', type=Path, required=True)
+    p.add_argument('--refine-translation-output-name', default='trans',
+                   help='RuntimeOptions.refine_translation_output_name used by the captured engine')
+    p.add_argument('--refine-rotation-output-name', default='rot',
+                   help='RuntimeOptions.refine_rotation_output_name used by the captured engine')
     p.add_argument('--atol', type=float, default=1e-5)
     p.add_argument('--rtol', type=float, default=1e-4)
     a = p.parse_args()
@@ -23,13 +27,21 @@ def main():
         if not (a.trace/'complete').is_file(): raise ValueError('incomplete trace')
         if a.stage != 'score' and not (a.stage.startswith('refine_') and a.stage[7:].isdigit()):
             raise ValueError('stage must be score or refine_N')
+        if a.stage != 'score':
+            names = (a.refine_translation_output_name, a.refine_rotation_output_name)
+            if any(not name or '/' in name or '..' in name for name in names):
+                raise ValueError('refinement output names must be nonempty tensor filenames without / or ..')
+            if names[0] == names[1]:
+                raise ValueError('translation and rotation output names must differ')
         a.output.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run([str(a.runner.resolve()), str(a.engine),
                         str(a.trace/f'{a.stage}_inputA.npy'), str(a.trace/f'{a.stage}_inputB.npy'),
                         str(a.output)], check=True)
         report = dict(engine=file_identity(a.engine), runner=file_identity(a.runner),
                       trace=str(a.trace), stage=a.stage, outputs={})
-        expected = {'score': 'scores'} if a.stage == 'score' else {'trans': f'{a.stage}_delta_translation_raw', 'rot': f'{a.stage}_delta_rotation_raw'}
+        expected = {'score': 'scores'} if a.stage == 'score' else {
+            a.refine_translation_output_name: f'{a.stage}_delta_translation_raw',
+            a.refine_rotation_output_name: f'{a.stage}_delta_rotation_raw'}
         if a.stage == 'score' and not (a.output/'score.npy').exists():
             outputs = list(a.output.glob('*.npy'))
             if len(outputs) != 1: raise ValueError('ambiguous scorer output mapping')
@@ -38,6 +50,9 @@ def main():
             value = np.load(a.output/f'{name}.npy', allow_pickle=False)
             reference = np.load(a.trace/f'{expected[name]}.npy', allow_pickle=False)
             if value.size != reference.size: raise ValueError('output element count mismatch')
+            # TensorRT may retain singleton axes, but candidate/component order must match.
+            if value.squeeze().shape != reference.squeeze().shape:
+                raise ValueError(f'output layout mismatch for {name}: {value.shape} vs {reference.shape}')
             report['outputs'][name] = compare_arrays(value.reshape(reference.shape), reference, a.atol, a.rtol)
         report['passes'] = bool(report['outputs']) and all(r['passes'] for r in report['outputs'].values())
         write_json(a.output/'comparison.json', report)

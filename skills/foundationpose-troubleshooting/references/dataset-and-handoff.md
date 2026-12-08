@@ -81,7 +81,6 @@ python3 "$SKILL/scripts/analyze_candidates.py" \
   --trace /path/to/register_pid_counter \
   --reference /tmp/pose-case/reference_pose.npy \
   --vertices-m /tmp/pose-case/vertices_m.npy \
-  --symmetries-m /tmp/pose-case/symmetries_m.npy \
   --threshold-mm 5 --output /tmp/candidate-analysis --plot
 ```
 
@@ -90,6 +89,10 @@ back to original-mesh coordinates, validates the selected pose, exports every
 candidate/stage to CSV, and summarizes the selected trajectory and GT oracle.
 The threshold classification uses vertex Hausdorff; discrete MSSD and ordinary
 corresponding-vertex maximum remain in the CSV. Optional plots use Matplotlib.
+Add `--symmetries-m /tmp/pose-case/symmetries_m.npy` only when that file exists:
+`prepare_bop.py` writes it when the dataset supplies `models_info.json`.
+Without it, the analysis uses identity only and does not account for other
+symmetry-equivalent poses.
 
 A passing candidate with a failing winner identifies a ranking opportunity.
 No passing final candidate implicates candidate generation/refinement/inputs
@@ -113,8 +116,9 @@ An engineer handoff should contain:
   and commands verified in a fresh process. `replay_network.py` can verify raw
   refiner/scorer outputs without loading CAD; it uses the bundled C++ runner
   compiled against CUDA and TensorRT 10, compatible trusted engine plans, and
-  FP32 IO named inputA/inputB with trans/rot outputs and score (or one uniquely
-  named scorer output). It does not test rendering or preprocessing.
+  FP32 IO named inputA/inputB with trans/rot outputs by default (custom names use
+  `--refine-translation-output-name` and `--refine-rotation-output-name`) and score
+  (or one uniquely named scorer output). It does not test rendering or preprocessing.
 
 Keep case-specific evidence out of the public skill, including private names,
 paths, results, hashes, logs, images, CAD, and tensors. Store the investigation

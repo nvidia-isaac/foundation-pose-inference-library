@@ -33,6 +33,7 @@ def build(frame, estimated_pose, vertices, faces, output, reference=None, region
     fig = make_subplots(rows=1, cols=len(views), specs=[[{'type': 'scene'} for _ in views]],
                         subplot_titles=[v[0] for v in views])
     point_traces, mesh_traces, all_points, exports, summary = [], [], [], [], {}
+    warnings = []
     overlay = cv2.cvtColor(frame['rgb'], cv2.COLOR_RGB2BGR)
     for column, (_, depth, pose, role) in enumerate(views, 1):
         xyz, colors, counts = point_cloud(depth, frame['rgb'], frame['K'], region, stride, limits, pixel_center_offset)
@@ -53,9 +54,14 @@ def build(frame, estimated_pose, vertices, faces, output, reference=None, region
             marker=dict(size=4, symbol='cross', color='#222222'), name=f'{role}: CAD origin',
             hovertemplate='Original mesh origin<extra></extra>'), row=1, col=column)
         exports.extend([(f'{role}_cloud.ply', xyz, colors, None), (f'{role}_cad.ply', cad, None, faces)])
-        rendered = render_depth(vertices, faces, pose, frame['K'], depth.shape, pixel_center_offset)
-        contours = cv2.findContours((rendered > 0).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
-        cv2.drawContours(overlay, contours, -1, (166, 160, 21) if role == 'reference' else (50, 122, 214), 1)
+        if np.any(cad[:, 2] <= 1e-6):
+            warnings.append(f'{role}: CAD reaches or crosses the near plane (Z <= 1e-6 m); '
+                            'RGB silhouette omitted because the CPU renderer cannot clip triangles. '
+                            'The 3D view and PLY exports retain the transformed CAD.')
+        else:
+            rendered = render_depth(vertices, faces, pose, frame['K'], depth.shape, pixel_center_offset)
+            contours = cv2.findContours((rendered > 0).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
+            cv2.drawContours(overlay, contours, -1, (166, 160, 21) if role == 'reference' else (50, 122, 214), 1)
     combined = np.concatenate(all_points)
     lo, hi = combined.min(0), combined.max(0)
     span = max(float((hi - lo).max()), .001)
@@ -85,7 +91,7 @@ plot.on('plotly_relayout', event => {
     image = base64.b64encode(encoded).decode()
     counts_text = '; '.join(f'{role}: {v["sampled_points"]} displayed points, {v["clipped_pixels"]} valid pixels excluded by depth range'
                             for role, v in summary.items())
-    report = dict(views=summary, region=region_name, stride_xy=stride,
+    report = dict(views=summary, warnings=warnings, region=region_name, stride_xy=stride,
         depth_range_m=[limits[0], limits[1] if np.isfinite(limits[1]) else None],
         mesh_vertices=len(vertices), mesh_triangles=len(faces), pixel_center_offset=pixel_center_offset,
         coordinates='OpenCV camera XYZ in metres; original-frame cam_T_obj; no mesh decimation')
@@ -94,13 +100,14 @@ plot.on('plotly_relayout', event => {
     for name, xyz, rgb, triangles in exports:
         write_ply(output / name, xyz, rgb, triangles)
     links = ' · '.join(f'<a href="{name}">{name}</a>' for name, *_ in exports)
+    warning_html = ''.join(f'<p class="note"><strong>Warning:</strong> {html.escape(w)}</p>' for w in warnings)
     document = f'''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
 <title>Pose / depth inspection</title><style>body{{font:15px system-ui;margin:24px;color:#243640}}img{{max-width:100%}}label{{margin-right:24px}}.note{{max-width:1100px}}#inspection{{width:100%}}</style>
 <h1>Pose / depth inspection</h1><p class="note">Orbit, zoom and pan in the 3D views. Cameras are synchronized. Click legend entries to toggle clouds, CAD and origins.</p>
 <p>{html.escape(counts_text)}. Region: {region_name}; sampling: every {stride} pixels in x/y. Invalid depth is omitted. Coordinates: metres.</p>
 <label>CAD opacity <input id="opacity" type="range" min="0" max="1" value=".35" step=".05"></label>
 <label>Point size <input id="point-size" type="range" min="1" max="8" value="2"></label>
-{graph}<h2>RGB with projected CAD outlines</h2><p>Orange: estimate. Teal: reference, when supplied. This is a full mesh silhouette and can include surfaces behind occluders.</p>
+{graph}<h2>RGB with projected CAD outlines</h2>{warning_html}<p>Orange: estimate. Teal: reference, when supplied. Each available outline is a full mesh silhouette and can include surfaces behind occluders.</p>
 <img alt="RGB with projected CAD silhouettes" src="data:image/png;base64,{image}">
 <p class="note">A cloud rendered from this CAD agrees with the reference CAD by construction. This is not independent proof of shape, calibration, or pose accuracy. RGB-derived poses are pseudo references, not measured ground truth. CAD uses neutral shading; projected RGB cloud colors are not CAD texture. Recorded depth is shown before FP preprocessing.</p>
 <p>PLY exports (camera metres): {links}. HTML alone contains the visualization; include these files to share exports too.</p>
