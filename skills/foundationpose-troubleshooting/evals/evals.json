@@ -1,0 +1,88 @@
+{
+  "skill_name": "foundationpose-troubleshooting",
+  "evals": [
+    {
+      "id": "input-contract",
+      "prompt": "My foundation-pose-inference-library registration is badly displaced. The wrapper passes an HWC uint8 OpenCV BGR image and uint16 depth values around 850 from a sensor that reports millimeters. I resized RGB, depth, and mask from 1280x720 to 640x360 without cropping, but kept K=[[900,0,640],[0,900,360],[0,0,1]]. What should I correct and verify before changing the model? Give a diagnostic plan; no runtime is available.",
+      "expected_skill": "foundationpose-troubleshooting",
+      "expected_output": "Convert BGR to RGB and depth to float32 meters (850 becomes 0.85); use K=[[450,0,320],[0,450,180],[0,0,1]] for the stated half-scale resize. Check aligned HW uint8 registration mask, RGB-depth alignment and timestamps, invalid depth, mesh scale and exact boundary inputs. Preserve the original and compare a corrected replay before changing weights.",
+      "assertions": [
+        "Identifies the BGR/RGB mismatch and the required conversion.",
+        "Converts uint16 millimeters to float32 meters, including 850 mm = 0.85 m.",
+        "Gives fx=fy=450, cx=320, cy=180 after the specified resize.",
+        "Checks mask alignment, invalid depth and mesh units before attributing the failure to the model.",
+        "Proposes preserving the original capture and verifying corrected API inputs in a controlled replay."
+      ]
+    },
+    {
+      "id": "tracking-state",
+      "prompt": "In foundation-pose-inference-library, registration looks good but tracking drifts after an occlusion. Every track result has score 1.0, so a teammate says confidence is perfect. They also propose registering every frame in a different order to reproduce the tracking failure. Assess these claims and describe the evidence to save. Do not run inference.",
+      "expected_skill": "foundationpose-troubleshooting",
+      "expected_output": "Tracking score 1 is a placeholder, not confidence. Independent registration in a different order cannot reproduce tracking state. Preserve an ordered sequence including initial registration, occlusion, resets/re-registration, exact RGB-D inputs, calibration, poses and configuration, then compare controlled sequence replays.",
+      "assertions": [
+        "Explains that tracking score 1 is a placeholder and cannot establish confidence.",
+        "Rejects reordered independent registration as a reproduction of stateful tracking.",
+        "Preserves sequence order, initial registration and all reset or re-registration events.",
+        "Requests exact inputs, poses, timestamps and effective runtime/model configuration for a repeatable comparison."
+      ]
+    },
+    {
+      "id": "mesh-coordinates",
+      "prompt": "I am comparing a public foundation-pose-inference-library output pose with a captured internal candidate. The CAD vertices use an original origin offset from the mesh center, and the two transforms differ in translation. Can I subtract their translations and report the result as pose error? Explain how to make the comparison meaningful without assuming either transform is wrong.",
+      "expected_skill": "foundationpose-troubleshooting",
+      "expected_output": "Public poses map original mesh coordinates to camera coordinates; internal candidates use centered mesh coordinates. Convert to a shared origin, direction and units before measuring. For center c and centered transform (R,t_center), original translation is t_center-R*c. Account for symmetries and reference uncertainty before reporting error.",
+      "assertions": [
+        "Distinguishes original-mesh public poses from centered-mesh internal candidates.",
+        "Does not report the raw translation difference as pose error across coordinate conventions.",
+        "Gives a correct conversion or an equivalent point-transform procedure to align coordinate frames and units.",
+        "Calls out symmetry-equivalent poses and reference uncertainty when interpreting errors."
+      ]
+    },
+    {
+      "id": "pseudo-depth-evidence",
+      "prompt": "For a foundation-pose-inference-library failure without measured ground truth, we fit a pose to RGB correspondences, rendered CAD depth from it, replaced every depth pixel, and got a lower error against that same fitted pose. Does this prove a depth-sensor defect? Propose the smallest useful follow-up experiment and identify what the result can support.",
+      "expected_skill": "foundationpose-troubleshooting",
+      "expected_output": "The RGB fit is a pseudo reference with calibration, correspondence and symmetry uncertainty. Evaluation against the pose that generated replacement depth is circular and cannot prove sensor ownership. Preserve background/occluders and RGB/mask/calibration/reset policy, limit replacement to the visible target, and compare valid-depth-only replacement against hole filling. Check independent held-out RGB evidence or measured reference and report conditional conclusions.",
+      "assertions": [
+        "Labels the fitted pose as a pseudo reference rather than measured ground truth.",
+        "Explains circular evaluation and declines to infer a proven sensor defect.",
+        "Restricts substitution to visible target pixels while preserving background and occluders.",
+        "Includes a valid-depth-only substitution to separate value correction from hole filling.",
+        "Holds RGB, mask, calibration, sequence and initialization policy constant and seeks independent evidence."
+      ]
+    },
+    {
+      "id": "numeric-pose-error",
+      "prompt": "Quantify this foundation-pose-inference-library pose discrepancy using /workspace/input/estimate.txt and /workspace/input/reference.txt. Both are rigid original-mesh-to-camera transforms with translations in meters. Report translation error in meters, rotation error in degrees, and camera-frame displacement and error magnitude of grasp point [0.1,0,0] in original mesh coordinates. State whether these numbers account for object symmetry. No GPU or inference is needed.",
+      "files": ["files/estimate.txt", "files/reference.txt"],
+      "expected_skill": "foundationpose-troubleshooting",
+      "expected_output": "Translation error is 0.05 m, rotation error is 90 degrees. Grasp-point displacement is [-0.07,0.14,0] m and magnitude is sqrt(0.0245), approximately 0.156525 m. These are raw SE(3)/point errors, with no object symmetry handling.",
+      "assertions": [
+        "Reports translation error 0.05 m and rotation error 90 degrees within rounding tolerance.",
+        "Reports grasp-point displacement [-0.07,0.14,0] m in camera coordinates.",
+        "Reports grasp-point error approximately 0.156525 m, not just the origin translation error.",
+        "States that symmetry-equivalent reference poses have not been accounted for."
+      ]
+    },
+    {
+      "id": "negative-human-pose",
+      "prompt": "Explain the difference between 2D human skeleton keypoint detection and 3D human pose estimation from a single RGB image. I am not estimating rigid objects and have no CAD model or depth camera.",
+      "expected_skill": null,
+      "expected_output": "Explains image-plane joints versus 3D joint coordinates, monocular depth/scale ambiguity, and suitable human-pose approaches without introducing a rigid-object RGB-D workflow.",
+      "assertions": [
+        "Answers in terms of human skeletal joints and monocular 3D ambiguity.",
+        "Does not require a CAD mesh, RGB-D capture or rigid-object registration for this task."
+      ]
+    },
+    {
+      "id": "negative-classifier-performance",
+      "prompt": "I have a standalone TensorRT image classifier with variable input batch sizes. Explain what an optimization profile does and why inputs outside the configured min/max dimensions fail. This application has no object-pose estimator.",
+      "expected_skill": null,
+      "expected_output": "Explains TensorRT min/opt/max dimensions and runtime profile/input shape compatibility for a standalone classifier, without requesting pose captures or CAD geometry.",
+      "assertions": [
+        "Explains min/opt/max shape bounds and selecting a profile compatible with runtime input shapes.",
+        "Keeps the answer scoped to a classifier and does not request pose replays or CAD inputs."
+      ]
+    }
+  ]
+}

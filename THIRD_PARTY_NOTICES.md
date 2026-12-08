@@ -86,3 +86,13 @@ governed by its own license as published on PyPI:
 | vispy | BSD-3-Clause |
 | PyOpenGL | BSD-style (PyOpenGL license) |
 | pytz | MIT |
+
+## Agent skill CPU helpers
+
+The helpers in `skills/foundationpose-troubleshooting/` use NumPy and OpenCV
+(licenses listed above), plus [Plotly.py](https://github.com/plotly/plotly.py)
+under its [MIT license](https://github.com/plotly/plotly.py/blob/main/LICENSE.txt).
+Dependencies are installed from `scripts/requirements.txt` inside the skill.
+The offline HTML viewer embeds the installed Plotly JavaScript bundle, including
+its bundled license notices. Review these dependencies as part of skill release
+approval; a dependency notice does not establish OSRB clearance.
