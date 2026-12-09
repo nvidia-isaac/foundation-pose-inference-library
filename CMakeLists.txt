@@ -20,6 +20,7 @@ set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 find_package(CUDAToolkit REQUIRED)
+find_package(Eigen3 REQUIRED)
 find_package(PNG REQUIRED)
 
 set(TENSORRT_ROOT "" CACHE PATH "TensorRT 10 root directory")
@@ -121,6 +122,7 @@ target_link_libraries(foundation_pose_nvidia
   PRIVATE
     CUDA::cudart
     ${CMAKE_DL_LIBS}
+    Eigen3::Eigen
     PNG::PNG
     ${TENSORRT_INFER_LIBRARY}
     ${TENSORRT_ONNXPARSER_LIBRARY})

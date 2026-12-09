@@ -102,6 +102,28 @@ def _make_arrays(
     return rgb, depth, mask, K
 
 
+class TestMultiviewRegistration(unittest.TestCase):
+    def test_calibrated_views_reach_native_api(self):
+        rgb, depth, mask, k = _make_arrays()
+        primary = RgbdFrame(rgb, depth, k, mask)
+        secondary = RgbdFrame(rgb, depth, k)
+        transform = np.eye(4)
+        transform[0, 3] = 0.4
+        lib = _make_fake_cdll()
+
+        def register(handle, frames, count, *args):
+            self.assertEqual(count, 2)
+            self.assertTrue(frames[0].mask_u8)
+            self.assertFalse(frames[1].mask_u8)
+            self.assertAlmostEqual(frames[1].camera_to_world_row_major[3], 0.4)
+            return 0
+
+        lib.fp_register_multiview.side_effect = register
+        with _build_estimator(lib, _make_fake_library(lib)) as estimator:
+            estimator.register_multiview([(primary, np.eye(4)), (secondary, transform)])
+        lib.fp_register_multiview.assert_called_once()
+
+
 # ===========================================================================
 # C handle leaks when _prepare raises after fp_create
 # ===========================================================================

@@ -71,3 +71,21 @@ depth in meters); they are validated, never converted. `intrinsics` stays host.
 
 See [`example/python/fp_single_object_app/`](../example/python/fp_single_object_app/)
 for a full, runnable synthetic-frame demo.
+
+### Multiview registration
+
+Pass synchronized RGB-D frames and their camera-to-world transforms in the same
+world coordinate system. Depth and extrinsic translations use meters. Only the
+primary frame needs an object mask.
+
+```python
+estimate = estimator.register_multiview([
+    (primary_frame, primary_camera_to_world),
+    (secondary_frame, secondary_camera_to_world),
+])
+```
+
+The returned pose maps mesh coordinates into the primary camera. Tracking can
+continue with frames from that camera. Each refinement iteration combines
+per-camera corrections to the same hypotheses. The final score sums per-view
+z-normalized ScoreNet outputs. The native build requires Eigen3 headers.
