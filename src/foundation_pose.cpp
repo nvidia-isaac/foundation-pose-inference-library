@@ -5,7 +5,6 @@
 
 #include "foundation_pose_nvidia/foundation_pose.hpp"
 
-#include <Eigen/Geometry>
 #include <numeric>
 #include <algorithm>
 #include <cmath>
@@ -23,6 +22,7 @@
 
 #include "foundation_pose_nvidia/builtin_raster_renderer.hpp"
 #include "foundation_pose_nvidia/exception.hpp"
+#include "math_utils.hpp"
 #include "pipeline_utils.hpp"
 
 namespace foundation_pose_nvidia {
@@ -330,21 +330,17 @@ PoseEstimate FoundationPose::registerMultiview(std::span<const ModelFreeReferenc
       !(depth_trust >= 0 && depth_trust <= 1)) {
     throw FoundationPoseError("Invalid multiview registration parameters");
   }
-  using Matrix = Eigen::Matrix<float, 4, 4, Eigen::RowMajor>;
-  std::vector<Matrix> primary_to_view;
+  std::vector<Mat4f> primary_to_view;
   for (const auto& view : views) {
     validateFrame(view.rgb_u8, view.depth_m, view.mask_u8, view.width, view.height,
                   &view == &views.front());
     validateIntrinsics(view.intrinsics);
     if (views.size() > 1) {
-      Eigen::Map<const Matrix> camera(view.camera_to_world.values.data());
-      auto rotation = camera.topLeftCorner<3, 3>();
-      if (!camera.allFinite() || !rotation.isUnitary(.001f) ||
-          rotation.determinant() < 0 || !camera.row(3).isApprox(Matrix::Identity().row(3))) {
+      if (!detail::isRigidTransform(view.camera_to_world)) {
         throw FoundationPoseError("camera_to_world must be a rigid transform");
       }
-      primary_to_view.emplace_back(camera.inverse() *
-          Eigen::Map<const Matrix>(views.front().camera_to_world.values.data()));
+      primary_to_view.push_back(detail::multiply(detail::inverseRigid(view.camera_to_world),
+                                                 views.front().camera_to_world));
     }
   }
   const auto& [width, height, rgb_u8, depth_m, mask_u8, intrinsics, camera_to_world] = views.front();
@@ -387,14 +383,14 @@ PoseEstimate FoundationPose::registerMultiview(std::span<const ModelFreeReferenc
                              stream_->get());
   } else {
     const int count = active_hypotheses_;
-    std::vector<Matrix> current(count), proposed(count);
-    const auto pose_bytes = count * sizeof(Matrix);
-    auto read_poses = [&](std::vector<Matrix>& host) {
+    std::vector<Mat4f> current(count), proposed(count);
+    const auto pose_bytes = count * sizeof(Mat4f);
+    auto read_poses = [&](std::vector<Mat4f>& host) {
       checkCuda(cudaMemcpyAsync(host.data(), poses, pose_bytes, cudaMemcpyDeviceToHost,
                                 stream_->get()), "download hypotheses");
       stream_->synchronize();
     };
-    auto upload_poses = [&](const std::vector<Matrix>& host) {
+    auto upload_poses = [&](const std::vector<Mat4f>& host) {
       checkCuda(cudaMemcpyAsync(poses, host.data(), pose_bytes, cudaMemcpyHostToDevice,
                                 stream_->get()), "upload hypotheses");
     };
@@ -403,14 +399,15 @@ PoseEstimate FoundationPose::registerMultiview(std::span<const ModelFreeReferenc
     // Each camera refines the same snapshot. The final pass scores the fused poses.
     for (int iteration = 0; iteration <= refine_iters; ++iteration) {
       bool scoring = iteration == refine_iters;
-      std::vector<Eigen::Vector4f> rotations(count, Eigen::Vector4f::Zero());
-      std::vector<Eigen::Vector3f> translations(count, Eigen::Vector3f::Zero());
-      std::vector<Eigen::Vector4f> reference(count);
+      std::vector<detail::Quaternion> rotations(count, detail::Quaternion{});
+      std::vector<Vec3f> translations(count);
+      std::vector<detail::Quaternion> reference(count);
       for (size_t v = 0; v < views.size(); ++v) {
         const auto& view = views[v];
-        const Matrix& transform = primary_to_view[v];
-        const Matrix inverse = transform.inverse();
-        for (int i = 0; i < count; ++i) proposed[i] = transform * current[i];
+        const Mat4f& transform = primary_to_view[v];
+        const Mat4f inverse = detail::inverseRigid(transform);
+        const Mat3f inverse_rotation = detail::rotationPart(inverse);
+        for (int i = 0; i < count; ++i) proposed[i] = detail::multiply(transform, current[i]);
         upload_poses(proposed);
         uploadFrameToDevice(view.rgb_u8, view.depth_m, view.mask_u8, view.width,
                             view.height, *workspace_, stream_->get());
@@ -435,23 +432,24 @@ PoseEstimate FoundationPose::registerMultiview(std::span<const ModelFreeReferenc
         read_poses(proposed);
         const float weight = v == 0 ? 1.f : extra_weight;
         for (int i = 0; i < count; ++i) {
-          Matrix start = transform * current[i];
-          Eigen::Vector3f delta = proposed[i].block<3,1>(0,3) - start.block<3,1>(0,3);
-          delta.z() *= depth_trust;
-          translations[i] += weight * inverse.topLeftCorner<3,3>() * delta;
-          Matrix back = inverse * proposed[i];
-          Eigen::Vector4f q = Eigen::Quaternionf(back.topLeftCorner<3,3>()).coeffs();
+          const auto start = detail::multiply(transform, current[i]);
+          Vec3f delta = detail::translationPart(proposed[i]) - detail::translationPart(start);
+          delta.z *= depth_trust;
+          translations[i] = translations[i] + detail::multiply(inverse_rotation, delta) * weight;
+          const auto back = detail::multiply(inverse, proposed[i]);
+          const auto q = detail::rotationQuaternion(detail::rotationPart(back));
           if (v == 0) reference[i] = q;
-          if (q.dot(reference[i]) < 0) q = -q;
-          rotations[i] += weight * q;
+          const float alignment = std::inner_product(q.begin(), q.end(), reference[i].begin(), 0.f);
+          const float signed_weight = alignment < 0 ? -weight : weight;
+          for (size_t j = 0; j < q.size(); ++j) rotations[i][j] += signed_weight * q[j];
         }
       }
       if (!scoring) {
         for (int i = 0; i < count; ++i) {
-          Eigen::Quaternionf q;
-          q.coeffs() = rotations[i].normalized();
-          current[i].topLeftCorner<3,3>() = q.toRotationMatrix();
-          current[i].block<3,1>(0,3) += translations[i] / (1.f + extra_weight * (views.size()-1));
+          detail::setRotationPart(current[i], detail::quaternionRotation(rotations[i]));
+          const float total_weight = 1.f + extra_weight * (views.size() - 1);
+          detail::setTranslationPart(current[i], detail::translationPart(current[i]) +
+                                                 translations[i] / total_weight);
         }
       }
     }

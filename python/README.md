@@ -88,4 +88,4 @@ estimate = estimator.register_multiview([
 The returned pose maps mesh coordinates into the primary camera. Tracking can
 continue with frames from that camera. Each refinement iteration combines
 per-camera corrections to the same hypotheses. The final score sums per-view
-z-normalized ScoreNet outputs. The native build requires Eigen3 headers.
+z-normalized ScoreNet outputs.

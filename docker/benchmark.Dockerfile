@@ -10,7 +10,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 # Isolated venv, pinned to the exact versions this runtime was validated with
 # (numpy stays <2 as bop_toolkit requires). bop_toolkit itself is installed
 # editable at run time from the mounted dataset tree (validated commit 0d62c3e7).
-RUN apt-get update && apt-get install -y libeigen3-dev --no-install-recommends \
+RUN apt-get update && apt-get install -y --no-install-recommends \
       libglvnd0 libgl1 libglx0 libegl1 libgles2 libopengl0 \
       libfontconfig1 libglib2.0-0 \
  && rm -rf /var/lib/apt/lists/* \
