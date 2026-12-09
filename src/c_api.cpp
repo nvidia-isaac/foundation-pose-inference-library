@@ -8,7 +8,6 @@
 #include <algorithm>
 #include <cstring>
 #include <exception>
-#include <format>
 #include <functional>
 #include <memory>
 #include <stdexcept>
@@ -246,7 +245,7 @@ int runGroup(fp_group* group,
     if (status[i] == FP_OBJECT_FAILED) {
       if (failures == 0) {
         writeError(error_buffer, error_buffer_size,
-                   std::format("object {}: {}", i, errors[i]));
+                   "object " + std::to_string(i) + ": " + errors[i]);
       }
       ++failures;
     }
@@ -437,7 +436,7 @@ fp_group_t* fp_group_create(const fp_create_options_t* objects,
     group->device_ids.reserve(object_count);
     for (size_t i = 0; i < object_count; ++i) {
       if (objects[i].cad_path == nullptr) {
-        throw FoundationPoseError(std::format("object {}: cad_path is required", i));
+        throw FoundationPoseError("object " + std::to_string(i) + ": cad_path is required");
       }
       auto handle = std::make_unique<fp_handle>();
       handle->estimator = std::make_unique<FoundationPose>(
