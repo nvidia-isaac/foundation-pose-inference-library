@@ -6,6 +6,7 @@
 #include "foundation_pose_nvidia/c_api.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstring>
 #include <exception>
 #include <format>
