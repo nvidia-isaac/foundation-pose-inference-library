@@ -55,6 +55,11 @@ class FoundationPose {
                              int n_refine = -1,
                              int n_hypotheses = -1);
 
+  // The first view supplies the mask and defines the returned camera frame.
+  PoseEstimate registerMultiview(std::span<const ModelFreeReferenceView> views,
+                                 int n_refine = -1, int n_hypotheses = -1,
+                                 float extra_weight = 1.f, float depth_trust = .3f);
+
   PoseEstimate trackFrame(const std::uint8_t* rgb_u8,
                           const float* depth_m,
                           int width,

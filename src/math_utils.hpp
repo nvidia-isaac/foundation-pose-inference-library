@@ -144,6 +144,56 @@ inline Mat4f inverseRigid(const Mat4f& t) {
   return makeTransform(r_t, inv_t);
 }
 
+inline bool isRigidTransform(const Mat4f& t) {
+  for (float value : t.values) {
+    if (!std::isfinite(value)) return false;
+  }
+  for (int col = 0; col < 4; ++col) {
+    if (std::abs(t(3, col) - (col == 3 ? 1.f : 0.f)) > 1e-5f) return false;
+  }
+  Vec3f axes[3];
+  for (int i = 0; i < 3; ++i) {
+    axes[i] = {t(0, i), t(1, i), t(2, i)};
+    for (int j = 0; j <= i; ++j) {
+      if (std::abs(dot(axes[i], axes[j]) - (i == j ? 1.f : 0.f)) > .001f) return false;
+    }
+  }
+  return dot(cross(axes[0], axes[1]), axes[2]) > 0.f;
+}
+
+// Quaternion coefficients in x, y, z, w order.
+using Quaternion = std::array<float, 4>;
+
+inline Quaternion rotationQuaternion(const Mat3f& r) {
+  const float trace = r(0,0) + r(1,1) + r(2,2);
+  if (trace > 0.f) {
+    const float s = 2.f * std::sqrt(1.f + trace);
+    return {(r(2,1) - r(1,2)) / s, (r(0,2) - r(2,0)) / s,
+            (r(1,0) - r(0,1)) / s, .25f * s};
+  }
+  // Use the largest diagonal near half turns, where w can vanish.
+  int i = r(1,1) > r(0,0) ? 1 : 0;
+  if (r(2,2) > r(i,i)) i = 2;
+  const int j = (i + 1) % 3, k = (i + 2) % 3;
+  const float s = 2.f * std::sqrt(1.f + r(i,i) - r(j,j) - r(k,k));
+  Quaternion q{};
+  q[i] = .25f * s;
+  q[j] = (r(j,i) + r(i,j)) / s;
+  q[k] = (r(k,i) + r(i,k)) / s;
+  q[3] = (r(k,j) - r(j,k)) / s;
+  return q;
+}
+
+inline Mat3f quaternionRotation(const Quaternion& q) {
+  const auto [x, y, z, w] = q;
+  const float s = 2.f / (x*x + y*y + z*z + w*w);
+  Mat3f r;
+  r.values = {1.f-s*(y*y+z*z), s*(x*y-z*w), s*(x*z+y*w),
+              s*(x*y+z*w), 1.f-s*(x*x+z*z), s*(y*z-x*w),
+              s*(x*z-y*w), s*(y*z+x*w), 1.f-s*(x*x+y*y)};
+  return r;
+}
+
 inline Mat3f rotationZ(float theta) {
   Mat3f out = Mat3f::identity();
   const float c = std::cos(theta);

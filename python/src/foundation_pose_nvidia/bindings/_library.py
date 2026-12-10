@@ -119,6 +119,12 @@ class FPLibrary:
             C.c_size_t,
         ]
         lib.fp_register_frame.restype = C.c_int
+        if hasattr(lib, "fp_register_multiview"):
+            lib.fp_register_multiview.argtypes = [
+                C.c_void_p, C.POINTER(ReferenceImageView), C.c_size_t, C.c_int, C.c_int,
+                C.c_float, C.c_float, C.POINTER(PoseResult), C.c_char_p, C.c_size_t,
+            ]
+            lib.fp_register_multiview.restype = C.c_int
         lib.fp_track_frame.argtypes = [
             C.c_void_p,
             C.POINTER(ImageView),

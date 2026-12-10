@@ -8,7 +8,6 @@
 #include <algorithm>
 #include <cstring>
 #include <exception>
-#include <format>
 #include <functional>
 #include <memory>
 #include <stdexcept>
@@ -246,7 +245,7 @@ int runGroup(fp_group* group,
     if (status[i] == FP_OBJECT_FAILED) {
       if (failures == 0) {
         writeError(error_buffer, error_buffer_size,
-                   std::format("object {}: {}", i, errors[i]));
+                   "object " + std::to_string(i) + ": " + errors[i]);
       }
       ++failures;
     }
@@ -377,6 +376,30 @@ int fp_register_frame(fp_handle_t* handle,
   }
 }
 
+int fp_register_multiview(fp_handle_t* handle, const fp_reference_image_view_t* views,
+                          size_t view_count, int n_refine, int n_hypotheses,
+                          float extra_weight, float depth_trust, fp_pose_result_t* result,
+                          char* error_buffer, size_t error_buffer_size) {
+  try {
+    if (!handle || !handle->estimator || !views || !view_count || !result)
+      throw FoundationPoseError("Invalid multiview registration arguments");
+    std::vector<ModelFreeReferenceView> frames;
+    frames.reserve(view_count);
+    for (size_t i = 0; i < view_count; ++i) {
+      if (view_count > 1 && !views[i].camera_to_world_row_major)
+        throw FoundationPoseError("Each view requires a camera_to_world transform");
+      frames.push_back(makeReferenceView(views[i]));
+    }
+    writeResult(handle->estimator->registerMultiview(frames, n_refine, n_hypotheses,
+                                                      extra_weight, depth_trust), result);
+    writeError(error_buffer, error_buffer_size, "");
+    return 0;
+  } catch (const std::exception& e) {
+    writeError(error_buffer, error_buffer_size, e.what());
+    return 1;
+  }
+}
+
 int fp_track_frame(fp_handle_t* handle,
                    const fp_image_view_t* image,
                    int n_refine,
@@ -413,7 +436,7 @@ fp_group_t* fp_group_create(const fp_create_options_t* objects,
     group->device_ids.reserve(object_count);
     for (size_t i = 0; i < object_count; ++i) {
       if (objects[i].cad_path == nullptr) {
-        throw FoundationPoseError(std::format("object {}: cad_path is required", i));
+        throw FoundationPoseError("object " + std::to_string(i) + ": cad_path is required");
       }
       auto handle = std::make_unique<fp_handle>();
       handle->estimator = std::make_unique<FoundationPose>(

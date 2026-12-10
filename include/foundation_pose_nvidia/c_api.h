@@ -352,6 +352,15 @@ FP_API int fp_register_frame(fp_handle_t* handle,
                              char* error_buffer,
                              size_t error_buffer_size);
 
+/** Register calibrated RGB-D views with camera-to-world extrinsics (meters).
+ * View zero supplies the required mask and defines the output and tracking frame.
+ * Default extra-view refinement weight is 1 and optical-axis trust is 0.3.
+ */
+FP_API int fp_register_multiview(fp_handle_t* handle, const fp_reference_image_view_t* views,
+                          size_t view_count, int n_refine, int n_hypotheses,
+                          float extra_weight, float depth_trust, fp_pose_result_t* result,
+                          char* error_buffer, size_t error_buffer_size);
+
 /**
  * @brief Track (refine from the previous pose) on one RGB-D frame.
  *

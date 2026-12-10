@@ -5,6 +5,7 @@
 
 #include "foundation_pose_nvidia/foundation_pose.hpp"
 
+#include <numeric>
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -21,6 +22,7 @@
 
 #include "foundation_pose_nvidia/builtin_raster_renderer.hpp"
 #include "foundation_pose_nvidia/exception.hpp"
+#include "math_utils.hpp"
 #include "pipeline_utils.hpp"
 
 namespace foundation_pose_nvidia {
@@ -317,8 +319,31 @@ PoseEstimate FoundationPose::registerFrame(const std::uint8_t* rgb_u8,
                                            CameraIntrinsics intrinsics,
                                            int n_refine,
                                            int n_hypotheses) {
-  validateFrame(rgb_u8, depth_m, mask_u8, width, height, true);
-  intrinsics = validateIntrinsics(intrinsics);
+  ModelFreeReferenceView primary{width, height, rgb_u8, depth_m, mask_u8, intrinsics};
+  return registerMultiview({&primary, 1}, n_refine, n_hypotheses);
+}
+
+PoseEstimate FoundationPose::registerMultiview(std::span<const ModelFreeReferenceView> views,
+                                              int n_refine, int n_hypotheses,
+                                              float extra_weight, float depth_trust) {
+  if (views.empty() || !std::isfinite(extra_weight) || extra_weight < 0 ||
+      !(depth_trust >= 0 && depth_trust <= 1)) {
+    throw FoundationPoseError("Invalid multiview registration parameters");
+  }
+  std::vector<Mat4f> primary_to_view;
+  for (const auto& view : views) {
+    validateFrame(view.rgb_u8, view.depth_m, view.mask_u8, view.width, view.height,
+                  &view == &views.front());
+    validateIntrinsics(view.intrinsics);
+    if (views.size() > 1) {
+      if (!detail::isRigidTransform(view.camera_to_world)) {
+        throw FoundationPoseError("camera_to_world must be a rigid transform");
+      }
+      primary_to_view.push_back(detail::multiply(detail::inverseRigid(view.camera_to_world),
+                                                 views.front().camera_to_world));
+    }
+  }
+  const auto& [width, height, rgb_u8, depth_m, mask_u8, intrinsics, camera_to_world] = views.front();
   const int refine_iters = n_refine >= 0 ? n_refine : config_.n_refine_iters;
   active_hypotheses_ =
       n_hypotheses > 0 ? std::min(n_hypotheses, workspace_->rotation_count)
@@ -349,13 +374,90 @@ PoseEstimate FoundationPose::registerFrame(const std::uint8_t* rgb_u8,
   seedPosesFromRotations(*workspace_, active_hypotheses_, stream_->get());
 
   float* poses = workspace_->poses.as<float>();
-  runRefinementLoop(poses, refine_iters, active_hypotheses_, width, height, intrinsics);
-
-  prepareNetworkInputs(poses, active_hypotheses_, width, height, intrinsics, 0.1f);
-  inference_->enqueueScore(workspace_->network_rendered.as<float>(),
-                           workspace_->network_observed.as<float>(),
-                           workspace_->scores.as<float>(), active_hypotheses_,
-                           stream_->get());
+  if (views.size() == 1) {
+    runRefinementLoop(poses, refine_iters, active_hypotheses_, width, height, intrinsics);
+    prepareNetworkInputs(poses, active_hypotheses_, width, height, intrinsics, 0.1f);
+    inference_->enqueueScore(workspace_->network_rendered.as<float>(),
+                             workspace_->network_observed.as<float>(),
+                             workspace_->scores.as<float>(), active_hypotheses_,
+                             stream_->get());
+  } else {
+    const int count = active_hypotheses_;
+    std::vector<Mat4f> current(count), proposed(count);
+    const auto pose_bytes = count * sizeof(Mat4f);
+    auto read_poses = [&](std::vector<Mat4f>& host) {
+      checkCuda(cudaMemcpyAsync(host.data(), poses, pose_bytes, cudaMemcpyDeviceToHost,
+                                stream_->get()), "download hypotheses");
+      stream_->synchronize();
+    };
+    auto upload_poses = [&](const std::vector<Mat4f>& host) {
+      checkCuda(cudaMemcpyAsync(poses, host.data(), pose_bytes, cudaMemcpyHostToDevice,
+                                stream_->get()), "upload hypotheses");
+    };
+    read_poses(current);
+    std::vector<float> fused(count, 0), scores(count);
+    // Each camera refines the same snapshot. The final pass scores the fused poses.
+    for (int iteration = 0; iteration <= refine_iters; ++iteration) {
+      bool scoring = iteration == refine_iters;
+      std::vector<detail::Quaternion> rotations(count, detail::Quaternion{});
+      std::vector<Vec3f> translations(count);
+      std::vector<detail::Quaternion> reference(count);
+      for (size_t v = 0; v < views.size(); ++v) {
+        const auto& view = views[v];
+        const Mat4f& transform = primary_to_view[v];
+        const Mat4f inverse = detail::inverseRigid(transform);
+        const Mat3f inverse_rotation = detail::rotationPart(inverse);
+        for (int i = 0; i < count; ++i) proposed[i] = detail::multiply(transform, current[i]);
+        upload_poses(proposed);
+        uploadFrameToDevice(view.rgb_u8, view.depth_m, view.mask_u8, view.width,
+                            view.height, *workspace_, stream_->get());
+        runDepthPreprocess(*workspace_, view.width, view.height, config_, stream_->get());
+        runDepthToXyz(*workspace_, view.width, view.height, view.intrinsics, config_, stream_->get());
+        if (scoring) {
+          prepareNetworkInputs(poses, count, view.width, view.height, view.intrinsics, .1f);
+          inference_->enqueueScore(workspace_->network_rendered.as<float>(),
+              workspace_->network_observed.as<float>(), workspace_->scores.as<float>(),
+              count, stream_->get());
+          checkCuda(cudaMemcpyAsync(scores.data(), workspace_->scores.data(), count * sizeof(float),
+                    cudaMemcpyDeviceToHost, stream_->get()), "download scores");
+          stream_->synchronize();
+          const double mean = std::accumulate(scores.begin(), scores.end(), 0.0) / count;
+          double variance = 0;
+          for (float score : scores) variance += (score - mean) * (score - mean);
+          const double scale = std::max(1e-6, std::sqrt(variance / std::max(1, count - 1)));
+          for (int i = 0; i < count; ++i) fused[i] += (scores[i] - mean) / scale;
+          continue;
+        }
+        runRefinementLoop(poses, 1, count, view.width, view.height, view.intrinsics);
+        read_poses(proposed);
+        const float weight = v == 0 ? 1.f : extra_weight;
+        for (int i = 0; i < count; ++i) {
+          const auto start = detail::multiply(transform, current[i]);
+          Vec3f delta = detail::translationPart(proposed[i]) - detail::translationPart(start);
+          delta.z *= depth_trust;
+          translations[i] = translations[i] + detail::multiply(inverse_rotation, delta) * weight;
+          const auto back = detail::multiply(inverse, proposed[i]);
+          const auto q = detail::rotationQuaternion(detail::rotationPart(back));
+          if (v == 0) reference[i] = q;
+          const float alignment = std::inner_product(q.begin(), q.end(), reference[i].begin(), 0.f);
+          const float signed_weight = alignment < 0 ? -weight : weight;
+          for (size_t j = 0; j < q.size(); ++j) rotations[i][j] += signed_weight * q[j];
+        }
+      }
+      if (!scoring) {
+        for (int i = 0; i < count; ++i) {
+          detail::setRotationPart(current[i], detail::quaternionRotation(rotations[i]));
+          const float total_weight = 1.f + extra_weight * (views.size() - 1);
+          detail::setTranslationPart(current[i], detail::translationPart(current[i]) +
+                                                 translations[i] / total_weight);
+        }
+      }
+    }
+    upload_poses(current);
+    checkCuda(cudaMemcpyAsync(workspace_->scores.data(), fused.data(), count * sizeof(float),
+              cudaMemcpyHostToDevice, stream_->get()), "upload fused scores");
+    stream_->synchronize();
+  }
   selectBestPoseOnDevice(poses, workspace_->scores.as<float>(), active_hypotheses_,
                          mesh_.center, workspace_->best_result.as<DevicePoseResult>(),
                          stream_->get());
