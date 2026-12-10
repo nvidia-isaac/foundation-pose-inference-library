@@ -128,6 +128,27 @@ class FPLibrary:
             C.c_size_t,
         ]
         lib.fp_track_frame.restype = C.c_int
+        lib.fp_register_frame_async.argtypes = [
+            C.c_void_p,
+            C.POINTER(ImageView),
+            C.c_int,
+            C.c_int,
+            C.c_void_p,
+            C.c_void_p,
+            C.c_char_p,
+            C.c_size_t,
+        ]
+        lib.fp_register_frame_async.restype = C.c_int
+        lib.fp_track_frame_async.argtypes = [
+            C.c_void_p,
+            C.POINTER(ImageView),
+            C.c_int,
+            C.c_void_p,
+            C.c_void_p,
+            C.c_char_p,
+            C.c_size_t,
+        ]
+        lib.fp_track_frame_async.restype = C.c_int
         lib.fp_synchronize_device.argtypes = [C.c_char_p, C.c_size_t]
         lib.fp_synchronize_device.restype = C.c_int
         lib.fp_build_info.argtypes = []

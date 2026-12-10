@@ -581,6 +581,19 @@ __global__ void selectBestPoseKernel(const float* poses,
   result->index = best;
 }
 
+__global__ void copyBestPoseKernel(const float* poses,
+                                   const DevicePoseResult* result,
+                                   float* dst_pose) {
+  const int element = threadIdx.x;
+  if (element < 16) {
+    dst_pose[element] = poses[result->index * 16 + element];
+  }
+}
+
+__global__ void setScoreKernel(float* score, float value) {
+  *score = value;
+}
+
 }  // namespace
 
 GpuWorkspace::GpuWorkspace(const Config& config, int max_hyp)
@@ -865,6 +878,19 @@ void selectBestPoseOnDevice(const float* poses,
                             cudaStream_t stream) {
   selectBestPoseKernel<<<1, 1, 0, stream>>>(poses, scores, batch_size, mesh_center, result);
   checkCuda(cudaGetLastError(), "selectBestPoseKernel");
+}
+
+void copyBestPoseOnDevice(const float* poses,
+                          const DevicePoseResult* result,
+                          float* dst_pose,
+                          cudaStream_t stream) {
+  copyBestPoseKernel<<<1, 16, 0, stream>>>(poses, result, dst_pose);
+  checkCuda(cudaGetLastError(), "copyBestPoseKernel");
+}
+
+void setScoreOnDevice(float* score, float value, cudaStream_t stream) {
+  setScoreKernel<<<1, 1, 0, stream>>>(score, value);
+  checkCuda(cudaGetLastError(), "setScoreKernel");
 }
 
 void copyPoseOnDevice(const float* src_pose, float* dst_pose, cudaStream_t stream) {

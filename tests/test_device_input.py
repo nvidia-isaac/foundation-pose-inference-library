@@ -29,10 +29,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "benchmarks"))
 import run_benchmark as rb  # noqa: E402
 
 CUDA_MEMCPY_HOST_TO_DEVICE = 1
+CUDA_MEMCPY_DEVICE_TO_HOST = 2
 
 
 class Cuda:
-    """Minimal libcudart shim: alloc, H2D copy, free."""
+    """Minimal libcudart shim for device memory and streams."""
 
     def __init__(self) -> None:
         last_error = None
@@ -46,24 +47,52 @@ class Cuda:
             raise RuntimeError(f"could not load libcudart: {last_error}")
         self.rt.cudaMalloc.argtypes = [C.POINTER(C.c_void_p), C.c_size_t]
         self.rt.cudaMemcpy.argtypes = [C.c_void_p, C.c_void_p, C.c_size_t, C.c_int]
+        self.rt.cudaMemcpyAsync.argtypes = [
+            C.c_void_p, C.c_void_p, C.c_size_t, C.c_int, C.c_void_p
+        ]
         self.rt.cudaFree.argtypes = [C.c_void_p]
+        self.rt.cudaStreamCreate.argtypes = [C.POINTER(C.c_void_p)]
+        self.rt.cudaStreamSynchronize.argtypes = [C.c_void_p]
+        self.rt.cudaStreamDestroy.argtypes = [C.c_void_p]
         self.allocations: list[C.c_void_p] = []
+        self.streams: list[C.c_void_p] = []
 
     def check(self, status: int, what: str) -> None:
         if status != 0:
             raise RuntimeError(f"{what} failed with CUDA error {status}")
 
     def to_device(self, array: np.ndarray) -> C.c_void_p:
-        ptr = C.c_void_p()
-        self.check(self.rt.cudaMalloc(C.byref(ptr), array.nbytes), "cudaMalloc")
-        self.allocations.append(ptr)
+        ptr = self.alloc(array.nbytes)
         self.check(
             self.rt.cudaMemcpy(ptr, array.ctypes.data_as(C.c_void_p), array.nbytes,
                                CUDA_MEMCPY_HOST_TO_DEVICE),
             "cudaMemcpy H2D")
         return ptr
 
+    def alloc(self, size: int) -> C.c_void_p:
+        ptr = C.c_void_p()
+        self.check(self.rt.cudaMalloc(C.byref(ptr), size), "cudaMalloc")
+        self.allocations.append(ptr)
+        return ptr
+
+    def copy_async(self, dst, src, size: int, kind: int, stream: C.c_void_p) -> None:
+        self.check(
+            self.rt.cudaMemcpyAsync(dst, src, size, kind, stream),
+            "cudaMemcpyAsync")
+
+    def create_stream(self) -> C.c_void_p:
+        stream = C.c_void_p()
+        self.check(self.rt.cudaStreamCreate(C.byref(stream)), "cudaStreamCreate")
+        self.streams.append(stream)
+        return stream
+
+    def synchronize(self, stream: C.c_void_p) -> None:
+        self.check(self.rt.cudaStreamSynchronize(stream), "cudaStreamSynchronize")
+
     def free_all(self) -> None:
+        for stream in self.streams:
+            self.rt.cudaStreamDestroy(stream)
+        self.streams.clear()
         for ptr in self.allocations:
             self.rt.cudaFree(ptr)
         self.allocations.clear()
@@ -115,6 +144,16 @@ def pose_of(result: rb.PoseResult) -> np.ndarray:
 def main() -> int:
     args = parse_args()
     lib = rb.load_library(Path(args.library) if args.library else None)
+    lib.fp_register_frame_async.argtypes = [
+        C.c_void_p, C.POINTER(rb.ImageView), C.c_int, C.c_int,
+        C.c_void_p, C.c_void_p, C.c_char_p, C.c_size_t,
+    ]
+    lib.fp_register_frame_async.restype = C.c_int
+    lib.fp_track_frame_async.argtypes = [
+        C.c_void_p, C.POINTER(rb.ImageView), C.c_int,
+        C.c_void_p, C.c_void_p, C.c_char_p, C.c_size_t,
+    ]
+    lib.fp_track_frame_async.restype = C.c_int
     layout = rb.validate_dataset(Path(args.bop_path), None, Path("/tmp"))
     if layout.errors:
         print(f"dataset validation failed: {layout.errors}")
@@ -194,6 +233,50 @@ def main() -> int:
     trk_delta = np.abs(pose_of(result) - host_trk_pose).max()
     print(f"track:    max|host-device| pose delta={trk_delta:.2e}")
     assert trk_delta == 0.0, f"track pose differs for device input ({trk_delta})"
+
+    # --- Async API: input production and result consumption share a caller stream. ---
+    stream = cuda.create_stream()
+    d_async_rgb = cuda.alloc(rgb.nbytes)
+    d_async_depth = cuda.alloc(depth.nbytes)
+    d_async_mask = cuda.alloc(mask.nbytes)
+    d_async_rgb2 = cuda.alloc(rgb2.nbytes)
+    d_async_depth2 = cuda.alloc(depth2.nbytes)
+    d_result = cuda.alloc(C.sizeof(rb.PoseResult))
+    cuda.copy_async(d_async_rgb, rgb.ctypes.data_as(C.c_void_p), rgb.nbytes,
+                    CUDA_MEMCPY_HOST_TO_DEVICE, stream)
+    cuda.copy_async(d_async_depth, depth.ctypes.data_as(C.c_void_p), depth.nbytes,
+                    CUDA_MEMCPY_HOST_TO_DEVICE, stream)
+    cuda.copy_async(d_async_mask, mask.ctypes.data_as(C.c_void_p), mask.nbytes,
+                    CUDA_MEMCPY_HOST_TO_DEVICE, stream)
+    async_reg_view = make_view(w, h, d_async_rgb, d_async_depth, d_async_mask, k)
+    async_reg = rb.PoseResult()
+    rc = lib.fp_register_frame_async(
+        handle, C.byref(async_reg_view), -1, -1, d_result, stream, err, len(err))
+    assert rc == 0, f"async register submission failed: {err.value.decode()}"
+    cuda.copy_async(C.byref(async_reg), d_result, C.sizeof(async_reg),
+                    CUDA_MEMCPY_DEVICE_TO_HOST, stream)
+
+    cuda.copy_async(d_async_rgb2, rgb2.ctypes.data_as(C.c_void_p), rgb2.nbytes,
+                    CUDA_MEMCPY_HOST_TO_DEVICE, stream)
+    cuda.copy_async(d_async_depth2, depth2.ctypes.data_as(C.c_void_p), depth2.nbytes,
+                    CUDA_MEMCPY_HOST_TO_DEVICE, stream)
+    async_trk_view = make_view(w, h, d_async_rgb2, d_async_depth2, None, k2)
+    async_trk = rb.PoseResult()
+    rc = lib.fp_track_frame_async(
+        handle, C.byref(async_trk_view), -1, d_result, stream, err, len(err))
+    assert rc == 0, f"async track submission failed: {err.value.decode()}"
+    cuda.copy_async(C.byref(async_trk), d_result, C.sizeof(async_trk),
+                    CUDA_MEMCPY_DEVICE_TO_HOST, stream)
+    cuda.synchronize(stream)
+
+    async_reg_delta = np.abs(pose_of(async_reg) - host_reg_pose).max()
+    async_trk_delta = np.abs(pose_of(async_trk) - host_trk_pose).max()
+    print(f"async:   register delta={async_reg_delta:.2e} "
+          f"track delta={async_trk_delta:.2e}")
+    assert async_reg.score == host_reg_score
+    assert async_reg_delta == 0.0
+    assert async_trk.score == 1.0
+    assert async_trk_delta == 0.0
 
     lib.fp_destroy(handle)
     cuda.free_all()

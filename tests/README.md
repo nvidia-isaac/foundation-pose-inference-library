@@ -68,6 +68,12 @@ The test stages a YCB-V frame into device memory with raw libcudart (no
 torch/cupy dependency) and asserts register and track results are bit-identical
 to the host-pointer path.
 
+It also exercises `fp_register_frame_async` and `fp_track_frame_async`: input
+copies are queued on a non-default caller stream immediately before submission,
+device results are copied back on that stream without an intervening
+synchronization, and both poses/scores are checked against the synchronous
+baseline. This covers both directions of the per-handle event bridge.
+
 ```bash
 ./run_dev.sh run --rm test tests/test_device_input.py
 ```

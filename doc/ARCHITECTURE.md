@@ -108,6 +108,26 @@ while (streaming)
 fp_destroy(h);
 ```
 
+CUDA pipeline integrations can keep results on the device and avoid host
+synchronization:
+
+```c
+fp_pose_result_t* device_pose;
+cudaMalloc(&device_pose, sizeof(*device_pose));
+
+fp_register_frame_async(h, &frame, -1, -1, device_pose, caller_stream, ...);
+launch_consumer<<<1, 1, 0, caller_stream>>>(device_pose);
+fp_track_frame_async(h, &next_frame, -1, device_pose, caller_stream, ...);
+```
+
+Each handle owns a private estimator stream plus two timing-disabled CUDA
+events. The input event makes work already queued on `caller_stream` visible to
+the estimator. The completion event makes the device result visible to work
+subsequently queued on `caller_stream`. These calls return after enqueueing and
+do not synchronize the host. Input buffers remain live until the caller stream
+passes the inserted completion wait. Calls on one handle remain host-thread
+serialized.
+
 For **multiple objects** on one shared frame, the `fp_group_*` API owns one
 estimator per object and evaluates them concurrently (one CUDA stream each,
 TensorRT engines shared across objects):
@@ -223,6 +243,11 @@ still handle:
 - Network input packing.
 - Refiner/scorer execution.
 - Best-pose selection.
+
+Registration copies the winning centered pose into tracking state with a CUDA
+kernel that reads the winning index on-device. Tracking also writes its
+constant score on-device. Neither operation requires a host index/score
+roundtrip; only the legacy synchronous APIs copy the final result to host.
 
 ### Minimal Skeleton
 
