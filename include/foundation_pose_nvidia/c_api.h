@@ -165,6 +165,14 @@ extern "C" {
 typedef struct fp_handle fp_handle_t;
 
 /**
+ * @brief Opaque CUDA stream handle used by the asynchronous C API.
+ *
+ * Pass a `cudaStream_t` value directly in C/C++, or an equivalent raw stream
+ * pointer from an FFI. `NULL` selects CUDA's default stream.
+ */
+typedef void* fp_cuda_stream_t;
+
+/**
  * @brief Construction options: model paths, device, and TensorRT tensor names.
  *
  * Zero-initialize (`= {0}`) and set at least @ref cad_path (model-based),
@@ -372,6 +380,48 @@ FP_API int fp_track_frame(fp_handle_t* handle,
                           fp_pose_result_t* result,
                           char* error_buffer,
                           size_t error_buffer_size);
+
+/**
+ * @brief Enqueue register work and a device result on a caller CUDA stream.
+ *
+ * The estimator executes on its private stream. Per-handle CUDA events order
+ * input production before estimator work and make the completed
+ * @p device_result visible to subsequent work on @p stream. The function
+ * returns after enqueueing; it does not synchronize either stream.
+ *
+ * Input buffers must remain valid until the caller stream reaches the inserted
+ * completion wait. @p device_result must point to CUDA device or managed memory
+ * on the estimator device. The handle is not thread-safe; calls on one handle
+ * must be submitted from one host thread.
+ *
+ * @return `0` if submission succeeded, non-zero on immediate validation or
+ *         enqueue failure. Runtime GPU failures are observed when the caller
+ *         later synchronizes its stream.
+ */
+FP_API int fp_register_frame_async(fp_handle_t* handle,
+                                   const fp_image_view_t* image,
+                                   int n_refine,
+                                   int n_hypotheses,
+                                   fp_pose_result_t* device_result,
+                                   fp_cuda_stream_t stream,
+                                   char* error_buffer,
+                                   size_t error_buffer_size);
+
+/**
+ * @brief Enqueue tracking and a device result on a caller CUDA stream.
+ *
+ * Ordering, lifetime, output-memory, error, and thread-safety semantics match
+ * ::fp_register_frame_async. A previously submitted register on the same
+ * handle is sufficient to seed tracking; stream/event ordering preserves the
+ * dependency without host synchronization.
+ */
+FP_API int fp_track_frame_async(fp_handle_t* handle,
+                                const fp_image_view_t* image,
+                                int n_refine,
+                                fp_pose_result_t* device_result,
+                                fp_cuda_stream_t stream,
+                                char* error_buffer,
+                                size_t error_buffer_size);
 
 /**
  * @defgroup fp_group Multi-object estimator group

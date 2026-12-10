@@ -317,6 +317,19 @@ PoseEstimate FoundationPose::registerFrame(const std::uint8_t* rgb_u8,
                                            CameraIntrinsics intrinsics,
                                            int n_refine,
                                            int n_hypotheses) {
+  enqueueRegisterFrame(rgb_u8, depth_m, mask_u8, width, height, intrinsics,
+                       n_refine, n_hypotheses);
+  return readBestResult();
+}
+
+void FoundationPose::enqueueRegisterFrame(const std::uint8_t* rgb_u8,
+                                          const float* depth_m,
+                                          const std::uint8_t* mask_u8,
+                                          int width,
+                                          int height,
+                                          CameraIntrinsics intrinsics,
+                                          int n_refine,
+                                          int n_hypotheses) {
   validateFrame(rgb_u8, depth_m, mask_u8, width, height, true);
   intrinsics = validateIntrinsics(intrinsics);
   const int refine_iters = n_refine >= 0 ? n_refine : config_.n_refine_iters;
@@ -359,21 +372,9 @@ PoseEstimate FoundationPose::registerFrame(const std::uint8_t* rgb_u8,
   selectBestPoseOnDevice(poses, workspace_->scores.as<float>(), active_hypotheses_,
                          mesh_.center, workspace_->best_result.as<DevicePoseResult>(),
                          stream_->get());
-
-  DevicePoseResult host_result;
-  checkCuda(cudaMemcpyAsync(&host_result, workspace_->best_result.data(), sizeof(host_result),
-                            cudaMemcpyDeviceToHost, stream_->get()),
-            "cudaMemcpyAsync best result");
-  stream_->synchronize();
-  checkCuda(cudaMemcpyAsync(workspace_->previous_centered_pose.data(),
-                            poses + host_result.index * 16, 16 * sizeof(float),
-                            cudaMemcpyDeviceToDevice, stream_->get()),
-            "cudaMemcpyAsync previous pose");
+  copyBestPoseOnDevice(poses, workspace_->best_result.as<DevicePoseResult>(),
+                       workspace_->previous_centered_pose.as<float>(), stream_->get());
   has_previous_pose_ = true;
-  PoseEstimate estimate;
-  estimate.pose = host_result.pose;
-  estimate.score = host_result.score;
-  return estimate;
 }
 
 PoseEstimate FoundationPose::trackFrame(const std::uint8_t* rgb_u8,
@@ -382,6 +383,16 @@ PoseEstimate FoundationPose::trackFrame(const std::uint8_t* rgb_u8,
                                         int height,
                                         CameraIntrinsics intrinsics,
                                         int n_refine) {
+  enqueueTrackFrame(rgb_u8, depth_m, width, height, intrinsics, n_refine);
+  return readBestResult();
+}
+
+void FoundationPose::enqueueTrackFrame(const std::uint8_t* rgb_u8,
+                                       const float* depth_m,
+                                       int width,
+                                       int height,
+                                       CameraIntrinsics intrinsics,
+                                       int n_refine) {
   validateFrame(rgb_u8, depth_m, nullptr, width, height, false);
   intrinsics = validateIntrinsics(intrinsics);
   if (!has_previous_pose_) {
@@ -398,15 +409,11 @@ PoseEstimate FoundationPose::trackFrame(const std::uint8_t* rgb_u8,
   float* poses = workspace_->poses.as<float>();
   runRefinementLoop(poses, refine_iters, 1, width, height, intrinsics);
 
-  const float score_one = 1.0f;
-  checkCuda(cudaMemcpyAsync(workspace_->scores.data(), &score_one, sizeof(float),
-                            cudaMemcpyHostToDevice, stream_->get()),
-            "cudaMemcpyAsync tracking score");
+  setScoreOnDevice(workspace_->scores.as<float>(), 1.0f, stream_->get());
   selectBestPoseOnDevice(poses, workspace_->scores.as<float>(), 1, mesh_.center,
                          workspace_->best_result.as<DevicePoseResult>(),
                          stream_->get());
   copyPoseOnDevice(poses, workspace_->previous_centered_pose.as<float>(), stream_->get());
-  return readBestResult();
 }
 
 void FoundationPose::validateFrame(const std::uint8_t* rgb_u8,

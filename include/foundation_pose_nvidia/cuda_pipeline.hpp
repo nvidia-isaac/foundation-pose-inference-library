@@ -152,6 +152,13 @@ void selectBestPoseOnDevice(const float* poses,
                             DevicePoseResult* result,
                             cudaStream_t stream);
 
+void copyBestPoseOnDevice(const float* poses,
+                          const DevicePoseResult* result,
+                          float* dst_pose,
+                          cudaStream_t stream);
+
+void setScoreOnDevice(float* score, float value, cudaStream_t stream);
+
 void copyPoseOnDevice(const float* src_pose,
                       float* dst_pose,
                       cudaStream_t stream);
