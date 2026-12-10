@@ -54,6 +54,8 @@ class Cuda:
         self.rt.cudaStreamCreate.argtypes = [C.POINTER(C.c_void_p)]
         self.rt.cudaStreamSynchronize.argtypes = [C.c_void_p]
         self.rt.cudaStreamDestroy.argtypes = [C.c_void_p]
+        self.rt.cudaGetDeviceCount.argtypes = [C.POINTER(C.c_int)]
+        self.rt.cudaSetDevice.argtypes = [C.c_int]
         self.allocations: list[C.c_void_p] = []
         self.streams: list[C.c_void_p] = []
 
@@ -79,6 +81,18 @@ class Cuda:
         self.check(
             self.rt.cudaMemcpyAsync(dst, src, size, kind, stream),
             "cudaMemcpyAsync")
+
+    def device_count(self) -> int:
+        count = C.c_int()
+        self.check(self.rt.cudaGetDeviceCount(C.byref(count)), "cudaGetDeviceCount")
+        return count.value
+
+    def alloc_on(self, device: int, size: int) -> C.c_void_p:
+        self.check(self.rt.cudaSetDevice(device), "cudaSetDevice")
+        try:
+            return self.alloc(size)
+        finally:
+            self.check(self.rt.cudaSetDevice(0), "cudaSetDevice")
 
     def create_stream(self) -> C.c_void_p:
         stream = C.c_void_p()
@@ -135,6 +149,13 @@ def make_view(width: int, height: int, rgb_ptr, depth_ptr, mask_ptr, k: np.ndarr
     view.mask_u8 = C.cast(mask_ptr, C.POINTER(C.c_uint8)) if mask_ptr else None
     view.k_row_major = k.ctypes.data_as(C.POINTER(C.c_float))
     return view
+
+
+def expect_failure(rc: int, err, expected: str, what: str) -> None:
+    message = err.value.decode()
+    assert rc != 0, f"{what}: expected failure, got success"
+    assert expected in message, f"{what}: expected {expected!r} in error, got {message!r}"
+    print(f"error path ok: {what}")
 
 
 def pose_of(result: rb.PoseResult) -> np.ndarray:
@@ -277,6 +298,50 @@ def main() -> int:
     assert async_reg_delta == 0.0
     assert async_trk.score == 1.0
     assert async_trk_delta == 0.0
+
+    # --- Async API error paths: rejected submissions return non-zero with a message. ---
+    rc = lib.fp_register_frame_async(
+        None, C.byref(async_reg_view), -1, -1, d_result, stream, err, len(err))
+    expect_failure(rc, err, "Invalid handle or image", "register with NULL handle")
+    rc = lib.fp_register_frame_async(handle, None, -1, -1, d_result, stream, err, len(err))
+    expect_failure(rc, err, "Invalid handle or image", "register with NULL image")
+    rc = lib.fp_register_frame_async(
+        handle, C.byref(async_reg_view), -1, -1, None, stream, err, len(err))
+    expect_failure(rc, err, "device_result is required", "register with NULL device_result")
+    host_result = rb.PoseResult()
+    rc = lib.fp_register_frame_async(
+        handle, C.byref(async_reg_view), -1, -1, C.byref(host_result), stream, err, len(err))
+    expect_failure(rc, err, "CUDA device or managed memory", "register into host memory")
+    rc = lib.fp_track_frame_async(
+        handle, C.byref(async_trk_view), -1, C.byref(host_result), stream, err, len(err))
+    expect_failure(rc, err, "CUDA device or managed memory", "track into host memory")
+    if cuda.device_count() > 1:
+        d_other_result = cuda.alloc_on(1, C.sizeof(rb.PoseResult))
+        rc = lib.fp_register_frame_async(
+            handle, C.byref(async_reg_view), -1, -1, d_other_result, stream, err, len(err))
+        expect_failure(rc, err, "estimator device", "register into another GPU's memory")
+    else:
+        print("error path skipped: register into another GPU's memory (single GPU)")
+
+    # A failure after stream bridging must leave the handle and stream usable.
+    fresh = lib.fp_create(C.byref(opt), C.byref(config), err, len(err))
+    assert fresh, f"fp_create failed: {err.value.decode()}"
+    fresh = C.c_void_p(fresh)
+    rc = lib.fp_track_frame_async(
+        fresh, C.byref(async_trk_view), -1, d_result, stream, err, len(err))
+    expect_failure(rc, err, "No previous pose", "track before register")
+    recovered = rb.PoseResult()
+    rc = lib.fp_register_frame_async(
+        fresh, C.byref(async_reg_view), -1, -1, d_result, stream, err, len(err))
+    assert rc == 0, f"async register after failure failed: {err.value.decode()}"
+    cuda.copy_async(C.byref(recovered), d_result, C.sizeof(recovered),
+                    CUDA_MEMCPY_DEVICE_TO_HOST, stream)
+    cuda.synchronize(stream)
+    recovered_delta = np.abs(pose_of(recovered) - host_reg_pose).max()
+    print(f"async:   register after failure delta={recovered_delta:.2e}")
+    assert recovered.score == host_reg_score
+    assert recovered_delta == 0.0
+    lib.fp_destroy(fresh)
 
     lib.fp_destroy(handle)
     cuda.free_all()

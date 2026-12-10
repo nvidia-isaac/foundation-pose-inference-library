@@ -74,6 +74,11 @@ device results are copied back on that stream without an intervening
 synchronization, and both poses/scores are checked against the synchronous
 baseline. This covers both directions of the per-handle event bridge.
 
+Error paths are checked too: a `NULL` handle, image, or `device_result`, a
+host-memory or other-GPU `device_result` (skipped on single-GPU machines), and
+track before register must fail with a message. After that last failure, an
+async register on the same handle and stream must still match the baseline.
+
 ```bash
 ./run_dev.sh run --rm test tests/test_device_input.py
 ```
