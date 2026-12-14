@@ -1,6 +1,6 @@
 ---
 name: foundationpose-troubleshooting
-description: Use a focused helper or documented setup step when investigating foundation-pose-inference-library pose, input, calibration, or numerical issues. A step may inspect or prepare local data, calculate geometry, compare arrays, visualize evidence, run a synthetic test, or perform optional native diagnostics by generating/applying reviewed patches, rebuilding source, or compiling/running a CUDA/TensorRT replay executable.
+description: Use a focused helper or documented setup step when investigating foundation-pose-inference-library pose, input, calibration, or numerical issues. A step may inspect or prepare local data, calculate geometry, compare arrays, visualize evidence, run this skill's bundled synthetic regression suite with unittest discovery, or perform optional native diagnostics by generating/applying reviewed patches, rebuilding source, or compiling/running a CUDA/TensorRT replay executable.
 license: Apache-2.0
 metadata:
   author: Zheng Wang <zhengwang@nvidia.com>

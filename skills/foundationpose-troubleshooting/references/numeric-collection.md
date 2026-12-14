@@ -263,10 +263,14 @@ scoring. Do not interpret a tracked score of 1 as evidence that tracking succeed
 
 ## Checks for the helper implementation
 
-The separate synthetic regression suite verifies the numeric helpers after edits;
-it does not run an investigation or capture real RGB-D data:
+The separate synthetic regression suite verifies the bundled helpers after edits.
+Set `SKILL` to this trusted skill installation; unittest discovery imports and
+executes its `test_*.py` modules. This check uses synthetic fixtures rather than
+capturing real RGB-D data:
 
 ```bash
+# Verify this skill's bundled helpers with their synthetic regression suite.
+# SKILL is the trusted foundationpose-troubleshooting installation directory.
 python3 -m unittest discover -s "$SKILL/scripts" -p 'test_*.py' -v
 ```
 
