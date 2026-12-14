@@ -267,9 +267,10 @@ The separate synthetic regression suite verifies the numeric helpers after edits
 it does not run an investigation or capture real RGB-D data:
 
 ```bash
-python3 "$SKILL/scripts/test_numeric_tools.py"
+python3 -m unittest discover -s "$SKILL/scripts" -p 'test_*.py' -v
 ```
 
 These tests verify measurements, input rejection, replay sequencing/error behavior,
-and patch drift rejection. They do not certify GPU inference parity; validate
+saved network-output comparisons, dataset and viewer helpers, and patch drift
+rejection. They do not certify GPU inference parity; validate
 instrumented and uninstrumented output on the same saved case in the target runtime.

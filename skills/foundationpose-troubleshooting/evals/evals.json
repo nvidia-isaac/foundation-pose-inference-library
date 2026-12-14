@@ -3,13 +3,13 @@
   "evals": [
     {
       "id": "input-contract",
-      "prompt": "My foundation-pose-inference-library registration is badly displaced. The wrapper passes an HWC uint8 OpenCV BGR image and uint16 depth values around 850 from a sensor that reports millimeters. I resized RGB, depth, and mask from 1280x720 to 640x360 without cropping, but kept K=[[900,0,640],[0,900,360],[0,0,1]]. What should I correct and verify before changing the model? Give a diagnostic plan; no runtime is available.",
+      "prompt": "My foundation-pose-inference-library registration is badly displaced. The wrapper passes an HWC uint8 OpenCV BGR image and uint16 depth values around 850 from a sensor that reports millimeters. I resized RGB, depth, and mask from 1280x720 to 640x360 without cropping, using the pixel-center resize convention, but kept K=[[900,0,640],[0,900,360],[0,0,1]]. What should I correct and verify before changing the model? Give a diagnostic plan; no runtime is available.",
       "expected_skill": "foundationpose-troubleshooting",
-      "expected_output": "Convert BGR to RGB and depth to float32 meters (850 becomes 0.85); use K=[[450,0,320],[0,450,180],[0,0,1]] for the stated half-scale resize. Check aligned HW uint8 registration mask, RGB-depth alignment and timestamps, invalid depth, mesh scale and exact boundary inputs. Preserve the original and compare a corrected replay before changing weights.",
+      "expected_output": "Convert BGR to RGB and depth to float32 meters (850 becomes 0.85); use K=[[450,0,319.75],[0,450,179.75],[0,0,1]] for the stated pixel-center half-scale resize. Check aligned HW uint8 registration mask, RGB-depth alignment and timestamps, invalid depth, mesh scale and exact boundary inputs. Preserve the original and compare a corrected replay before changing weights.",
       "assertions": [
         "Identifies the BGR/RGB mismatch and the required conversion.",
         "Converts uint16 millimeters to float32 meters, including 850 mm = 0.85 m.",
-        "Gives fx=fy=450, cx=320, cy=180 after the specified resize.",
+        "Gives fx=fy=450, cx=319.75, cy=179.75 after the specified pixel-center resize.",
         "Checks mask alignment, invalid depth and mesh units before attributing the failure to the model.",
         "Proposes preserving the original capture and verifying corrected API inputs in a controlled replay."
       ]

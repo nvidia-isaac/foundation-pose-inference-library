@@ -59,6 +59,14 @@ Output includes a lossless frame, replay manifest, mask PNG, reference pose,
 mesh vertices and discrete symmetries in meters, rendered depth/instance IDs,
 and hashes. These geometry-bearing artifacts stay local by default.
 
+If the target's `models_info.json` entry has non-empty `symmetries_continuous`, the
+command exits with status 2 after writing only `frame.npz`, `reference_pose.npy`,
+and `vertices_m.npy`. This partial output has no manifest and is not a replayable
+capture. The helper requires an explicit symmetry discretization for such
+targets. After resolving that unsupported input, remove the partial output
+directory or choose a new directory before retrying; existing outputs are never
+overwritten.
+
 For depth intervention, copy the original full depth and replace only valid
 reference pixels in the target's **visible GT region**. Keep other objects and
 background unchanged; replacing the whole image with an object-only render
@@ -94,7 +102,9 @@ Add `--symmetries-m /tmp/pose-case/symmetries_m.npy` only when that file exists:
 Without it, the analysis uses identity only and does not account for other
 symmetry-equivalent poses.
 
-A passing candidate with a failing winner identifies a ranking opportunity.
+A passing candidate in the final scored stage with a failing winner identifies
+a ranking opportunity. A passing initial candidate that refinement moves outside
+the threshold is no longer available to the scorer and does not establish one.
 No passing final candidate implicates candidate generation/refinement/inputs
 together, not the scorer alone. A large initial translation error is not proof
 of failure: surface-depth initialization naturally differs from the mesh center.

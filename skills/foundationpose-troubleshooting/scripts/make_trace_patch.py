@@ -91,7 +91,8 @@ def main():
             stream.write(patch)
     except (ValueError, OSError) as exc:
         parser.exit(2, f"error: {exc}\n")
-    print(f"Wrote {args.output}; checkout unchanged. Apply with git apply --check, then git apply; rebuild.")
+    print(f"Wrote {args.output}; checkout unchanged. Inspect the full diff and tracing header "
+          "before applying in an isolated worktree and rebuilding; see references/numeric-collection.md.")
 
 
 if __name__ == "__main__":
