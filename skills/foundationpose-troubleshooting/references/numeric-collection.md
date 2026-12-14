@@ -153,6 +153,8 @@ reviewed patch in an isolated worktree and rebuild there using the normal build
 container as an unprivileged user:
 
 ```bash
+# Optional instrumentation setup: apply the locally generated, reviewed patch
+# in the investigation worktree, then execute the native library build.
 git apply /tmp/fp-numeric.patch
 ./run_dev.sh run --rm build
 ```
@@ -187,11 +189,13 @@ Only directories with a `complete` file represent completed captures.
 
 Use `analyze_candidates.py` to export stage errors, coverage and ranking, as
 described in [dataset diagnosis and handoff](dataset-and-handoff.md). To replay
-a saved network stage independently of CAD/rendering. Compile the small runner
+a saved network stage independently of CAD/rendering, compile the small runner
 inside the same CUDA/TensorRT environment (adjust include/library paths for your
 installation); no Python TensorRT or PyTorch package is needed:
 
 ```bash
+# Optional native replay setup: compile the bundled CUDA/TensorRT runner.
+# This writes an executable; inference is a separate command below.
 c++ -std=c++17 -O2 -I/usr/local/cuda/include \
   "$SKILL/assets/replay_network.cpp" -L/usr/local/cuda/lib64 \
   -lnvinfer -lcudart -o /tmp/fp-network-replay

@@ -1,6 +1,6 @@
 ---
 name: foundationpose-troubleshooting
-description: Use when investigating registration, tracking, calibration, or numerical issues in foundation-pose-inference-library. A modular guide with independent analysis utilities, geometry helpers, dataset preparation, visualization, optional native replay and instrumentation patch generation, and synthetic regression tests. Each helper or command example performs only its documented step.
+description: Use a focused helper or documented setup step when investigating foundation-pose-inference-library pose, input, calibration, or numerical issues. A step may inspect or prepare local data, calculate geometry, compare arrays, visualize evidence, run a synthetic test, or perform optional native diagnostics by generating/applying reviewed patches, rebuilding source, or compiling/running a CUDA/TensorRT replay executable.
 license: Apache-2.0
 metadata:
   author: Zheng Wang <zhengwang@nvidia.com>

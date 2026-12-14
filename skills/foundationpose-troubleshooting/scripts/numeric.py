@@ -1,7 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""CPU-only FoundationPose input, pose, and tensor measurements (NumPy only)."""
+"""Inspect one FoundationPose RGB-D capture or compare saved poses/arrays.
+
+This NumPy-only helper performs the selected numeric measurement and can write
+its JSON result. Its shared validation, hashing, and comparison functions also
+support the other investigation helpers.
+"""
 
 import argparse
 import hashlib

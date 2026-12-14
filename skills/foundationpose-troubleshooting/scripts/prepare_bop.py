@@ -1,7 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Make one lossless registration capture with an occlusion-aware BOP GT mask."""
+"""Prepare one BOP registration capture for a FoundationPose investigation.
+
+Read local RGB, depth, calibration, existing GT, and CAD; validate them and write
+a new capture bundle with an occlusion-aware mask and geometry references.
+This is the data-preparation step; inference and analysis use separate helpers.
+"""
 import argparse
 import json
 from pathlib import Path

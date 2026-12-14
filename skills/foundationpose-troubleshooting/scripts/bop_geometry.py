@@ -1,7 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Binary little-endian PLY reader and shared depth-buffer rasterizer.
-CPU pinhole projection at pixel centers; near-plane-crossing triangles are omitted.
+"""Geometry support for preparing and inspecting a FoundationPose capture.
+
+Provides a binary little-endian PLY reader and CPU depth-buffer rasterizer to
+other helpers. Projects at pixel centers and omits near-plane-crossing triangles.
+This module exposes geometry functions; callers choose the investigation step.
 """
 from pathlib import Path
 import math
