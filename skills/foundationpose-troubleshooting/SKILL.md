@@ -1,6 +1,6 @@
 ---
 name: foundationpose-troubleshooting
-description: Use a focused helper or documented setup step when investigating foundation-pose-inference-library pose, input, calibration, or numerical issues. A step may inspect or prepare local data, calculate geometry, compare arrays, visualize evidence, run this skill's bundled synthetic regression suite with unittest discovery, or perform optional native diagnostics by generating/applying reviewed patches, rebuilding source, or compiling/running a CUDA/TensorRT replay executable.
+description: Troubleshoot foundation-pose-inference-library pose, input, calibration, or numerical issues with independent modules and examples. Each file implements only its named part. numeric.py inspects/compares arrays; geometry modules load/project meshes; mesh_metrics.py computes pose/mesh errors; prepare_bop.py prepares captures; analyze_candidates.py analyzes saved candidate coverage/ranking; pseudo_reference.py fits/renders references; build_3d_viewer.py visualizes; replay_capture.py replays captures; replay_network.py compares saved outputs; test modules and unittest discovery run the bundled synthetic regression suite. Optional documented native steps generate/apply reviewed instrumentation patches, rebuild the library, and compile/run CUDA/TensorRT replay. Select the component needed for the investigation.
 license: Apache-2.0
 metadata:
   author: Zheng Wang <zhengwang@nvidia.com>

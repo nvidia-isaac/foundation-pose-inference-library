@@ -1,7 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Attribute a completed registration trace to candidate coverage or ranking."""
+"""Analyze candidate coverage/ranking in a saved FoundationPose registration trace.
+
+Read a completed trace, reference pose, and mesh vertices; calculate candidate
+errors and write CSV/JSON with optional plots. This is the post-capture analysis
+component; collecting traces and native replay are separate investigation steps.
+"""
 import argparse
 import csv
 import json

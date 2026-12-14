@@ -1,7 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Explicit mesh error metrics; vertices, poses, and symmetry translations use meters."""
+"""Shared pose/mesh error calculations for FoundationPose investigation helpers.
+
+This module's role is to compute vertex distances and discrete symmetry-aware
+errors from supplied arrays. Vertices, poses, and symmetry translations use
+meters. Callers load evidence, select candidates, or generate reports.
+"""
 import numpy as np
 from numeric import validate_pose
 
