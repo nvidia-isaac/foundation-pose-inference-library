@@ -113,12 +113,15 @@ An engineer handoff should contain:
   RGB/GT/prediction overlays, depth residual maps, calibrated camera-frame CAD
   versus depth projections, error distributions, and candidate convergence/ranking.
 - Completed traces for representative cases, exact network tensors when needed,
-  and commands verified in a fresh process. `replay_network.py` can verify raw
-  refiner/scorer outputs without loading CAD; it uses the bundled C++ runner
-  compiled against CUDA and TensorRT 10, compatible trusted engine plans, and
+  and commands verified in a fresh process. Run the bundled C++ replay runner
+  explicitly, then use `replay_network.py` to compare its saved refiner/scorer
+  outputs with captured arrays. The native runner needs CUDA and TensorRT 10,
+  compatible trusted engine plans, and
   FP32 IO named inputA/inputB with trans/rot outputs by default (custom names use
   `--refine-translation-output-name` and `--refine-rotation-output-name`) and score
-  (or one uniquely named scorer output). It does not test rendering or preprocessing.
+  (or one uniquely named scorer output). Preserve native execution provenance
+  separately. The comparison helper does not execute the runner, load CAD, or
+  test rendering or preprocessing.
 
 Keep case-specific evidence out of the public skill, including private names,
 paths, results, hashes, logs, images, CAD, and tensors. Store the investigation

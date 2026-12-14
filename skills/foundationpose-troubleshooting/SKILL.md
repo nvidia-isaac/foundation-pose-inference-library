@@ -1,6 +1,6 @@
 ---
 name: foundationpose-troubleshooting
-description: Diagnose registration errors, tracking drift, input/calibration problems, or numerical differences in foundation-pose-inference-library. Inspect point clouds and posed CAD, construct RGB-derived pseudo references when GT is missing, and collect controlled RGB-D replays and optional CUDA traces.
+description: Use when investigating registration, tracking, calibration, or numerical issues in foundation-pose-inference-library. A modular guide with independent analysis utilities, geometry helpers, dataset preparation, visualization, optional native replay and instrumentation patch generation, and synthetic regression tests. Each helper or command example performs only its documented step.
 license: Apache-2.0
 metadata:
   author: Zheng Wang <zhengwang@nvidia.com>
@@ -17,12 +17,18 @@ patch helpers when needed. Check the current source before relying on
 implementation details. Input/pose measurements and diagnostic advice can run
 without the library, CUDA, model weights, or a checkout.
 
+This package supplies independent components for an investigation. Select the
+component that matches the evidence needed; no single script implements the
+whole workflow. Shared modules supply geometry or metrics to other helpers.
+The `test_*.py` files verify those components using synthetic fixtures. Shell
+examples show individual setup, analysis, test, or optional instrumentation steps.
+
 Keep this public skill and its examples generic. Store private dataset names,
 paths, case identifiers, results, and evidence links only in a separate local
 investigation bundle. Use synthetic or explicitly public inputs for published
 examples; derived images and tensors can reveal private geometry too.
 
-## Investigation
+## Instructions
 
 1. Preserve one failing capture and a successful control. Identify registration
    versus tracking, frame/object IDs, resets, timestamps, implementation revision,
@@ -69,7 +75,26 @@ examples; derived images and tensors can reveal private geometry too.
    mesh exports local. Images, point clouds, and tensors can reveal geometry too;
    assembling local evidence does not imply authorization to publish it.
 
-## Helpers
+## Available scripts
+
+| Component | Purpose and inputs | Effects |
+| --- | --- | --- |
+| `numeric.py` | Inspect one RGB-D NPZ or compare poses/arrays | Read local data; write optional JSON |
+| `mesh_metrics.py` | Pose/mesh distance and discrete symmetry calculations | Shared CPU library; no CLI or replay |
+| `bop_geometry.py` | PLY loading and triangle depth rasterization | Shared CPU library for dataset preparation and rendering |
+| `visual_geometry.py` | Mesh I/O, point clouds, camera-Z renders, PLY export | Shared CPU geometry library |
+| `prepare_bop.py` | Package BOP inputs with existing GT, a visible mask, and reference geometry | Write a new capture directory; does not generate pseudo GT |
+| `analyze_candidates.py` | Attribute an existing registration trace to coverage or ranking | Write CSV/JSON and optional plots |
+| `pseudo_reference.py` | Fit RGB correspondences, render a supplied pose, or prepare depth interventions | Write reference arrays or new replay captures |
+| `build_3d_viewer.py` | Inspect a saved RGB-D frame with posed CAD | Write offline HTML and camera-frame PLY files |
+| `replay_capture.py` | Validate or replay an ordered capture manifest | Write evidence; replay imports the selected checkout and loads its native library; Git/GPU queries record provenance |
+| `replay_network.py` | Compare saved native replay outputs against captured tensors | Read NPY arrays and write comparison JSON; does not launch an executable |
+| `make_trace_patch.py` | Generate a numeric instrumentation diff for a known source revision | Read source and header template; write a new patch; never apply it or build code |
+| `assets/fp_numeric_trace.hpp` | Optional instrumentation installed by the reviewed patch | Capture numeric arrays only in an instrumented library with tracing enabled |
+| `assets/replay_network.cpp` | Standalone replay using a trusted TensorRT engine and captured inputs | Native GPU execution; write a new output directory |
+| `test_numeric_tools.py`, `test_dataset_tools.py`, `test_visual_tools.py`, `test_network_replay.py` | Synthetic regression tests for the components above | Temporary fixtures and assertions; some tests invoke the helpers or compile/run a host-only trace test |
+
+## Examples
 
 In a source checkout, set `SKILL=skills/foundationpose-troubleshooting` from the
 repository root. For a catalog installation, set `SKILL` to the absolute path
@@ -103,6 +128,12 @@ patch, refuses unrecognized source anchors, and does not edit the checkout. Appl
 and rebuild when intermediate capture is needed. Disable CUDA graph capture for
 these synchronous dumps, keep the capture short, and measure performance in a
 separate uninstrumented run.
+
+Use a trusted checkout, native library, runner, and engine for optional replay.
+Generate instrumentation only when it is within the requested investigation
+scope. Inspect the full diff before applying it in an isolated worktree and
+rebuilding the library. Source changes and native execution are explicit steps;
+the patch generator and saved-output comparator do not perform them automatically.
 
 ## Evaluation
 

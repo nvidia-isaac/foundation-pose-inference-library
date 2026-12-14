@@ -4,7 +4,6 @@
 """CPU regression checks; no CAD, CUDA context, or model weights required."""
 
 import json
-import os
 from pathlib import Path
 import shutil
 import stat
@@ -221,7 +220,7 @@ int main() {
             existing.mkdir()
             existing.chmod(0o755)
             for capture_root in (root / 'new' / 'nested', existing):
-                env = dict(os.environ, FP_NUMERIC_TRACE_DIR=str(capture_root), FP_NUMERIC_TRACE_TENSORS='0')
+                env = {'FP_NUMERIC_TRACE_DIR': str(capture_root), 'FP_NUMERIC_TRACE_TENSORS': '0'}
                 subprocess.run([str(binary)], env=env, check=True, capture_output=True)
                 trace, = capture_root.iterdir()
                 self.assertEqual(stat.S_IMODE(trace.stat().st_mode), 0o700)
@@ -234,7 +233,7 @@ int main() {
             blocked = root / 'blocked'
             blocked.write_text('not a directory')
             result = subprocess.run([str(binary)], capture_output=True, text=True,
-                                    env=dict(os.environ, FP_NUMERIC_TRACE_DIR=str(blocked)))
+                                    env={'FP_NUMERIC_TRACE_DIR': str(blocked), 'FP_NUMERIC_TRACE_TENSORS': '0'})
             self.assertEqual(result.returncode, 2)
             self.assertIn('Cannot create numeric trace directory', result.stderr)
 

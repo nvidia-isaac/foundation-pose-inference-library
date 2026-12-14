@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Exercise the replay CLI with synthetic runner outputs; no TensorRT required."""
+"""Regression tests for saved-output comparison using synthetic arrays, without TensorRT."""
+from contextlib import redirect_stdout, redirect_stderr
+import io
 import json
 from pathlib import Path
-import subprocess
-import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 
 import numpy as np
+from replay_network import main
 
 
 class NetworkReplay(unittest.TestCase):
@@ -20,41 +22,32 @@ class NetworkReplay(unittest.TestCase):
         self.trace = self.root / 'trace'
         self.trace.mkdir()
         (self.trace / 'complete').write_text('ok\n')
-        self.engine = self.root / 'runner fixtures' / 'fake.plan'
-        self.engine.parent.mkdir()
-        self.engine.write_bytes(b'synthetic engine placeholder')
-        self.runner = self.root / 'fake runner'
-        self.runner.write_text(f'''#!{sys.executable}
-from pathlib import Path
-import shutil
-import sys
-output = Path(sys.argv[4])
-output.mkdir()
-for value in Path(sys.argv[1]).parent.glob('*.npy'):
-    shutil.copyfile(value, output / value.name)
-''')
-        self.runner.chmod(0o700)
-        self.output = self.root / 'output'
+        self.replayed = self.root / 'replayed arrays'
+        self.replayed.mkdir()
+        self.output = self.root / 'comparison.json'
 
     def run_replay(self, stage='refine_0', options=()):
-        for name in ('inputA', 'inputB'):
-            np.save(self.trace / f'{stage}_{name}.npy', np.zeros((2, 6, 1, 1), np.float32))
-        return subprocess.run([sys.executable, str(Path(__file__).with_name('replay_network.py')),
-                               '--trace', str(self.trace), '--stage', stage,
-                               '--runner', str(self.runner), '--engine', str(self.engine),
-                               '--output', str(self.output), *options], capture_output=True, text=True)
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            try:
+                code = main(['--trace', str(self.trace), '--stage', stage,
+                             '--replayed-output', str(self.replayed),
+                             '--output', str(self.output), *options])
+            except SystemExit as error:
+                code = error.code
+        return SimpleNamespace(returncode=code, stdout=stdout.getvalue(), stderr=stderr.getvalue())
 
     def refinement_outputs(self, names=('trans', 'rot'), shape=(2, 3)):
         for name, field in zip(names, ('translation', 'rotation')):
             values = np.arange(6, dtype=np.float32).reshape(2, 3)
             np.save(self.trace / f'refine_0_delta_{field}_raw.npy', values)
-            np.save(self.engine.parent / f'{name}.npy', values.reshape(shape))
+            np.save(self.replayed / f'{name}.npy', values.reshape(shape))
 
     def test_default_refinement_names(self):
         self.refinement_outputs()
         result = self.run_replay()
         self.assertEqual(result.returncode, 0, result.stderr)
-        report = json.loads((self.output / 'comparison.json').read_text())
+        report = json.loads(self.output.read_text())
         self.assertTrue(report['passes'])
         self.assertEqual(set(report['outputs']), {'trans', 'rot'})
 
@@ -63,7 +56,7 @@ for value in Path(sys.argv[1]).parent.glob('*.npy'):
         result = self.run_replay(options=('--refine-translation-output-name', 'translation_out',
                                           '--refine-rotation-output-name', 'rotation_out'))
         self.assertEqual(result.returncode, 0, result.stderr)
-        report = json.loads((self.output / 'comparison.json').read_text())
+        report = json.loads(self.output.read_text())
         self.assertTrue(report['passes'])
         self.assertEqual(set(report['outputs']), {'translation_out', 'rotation_out'})
 
@@ -72,9 +65,9 @@ for value in Path(sys.argv[1]).parent.glob('*.npy'):
         result = self.run_replay()
         self.assertEqual(result.returncode, 2)
         self.assertIn('output layout mismatch', result.stderr)
-        self.assertFalse((self.output / 'comparison.json').exists())
+        self.assertFalse(self.output.exists())
 
-    def test_output_name_collision_is_rejected_before_running(self):
+    def test_output_name_collision_is_rejected(self):
         result = self.run_replay(options=('--refine-rotation-output-name', 'trans'))
         self.assertEqual(result.returncode, 2)
         self.assertIn('output names must differ', result.stderr)
@@ -83,12 +76,46 @@ for value in Path(sys.argv[1]).parent.glob('*.npy'):
     def test_uniquely_named_score_with_singleton_dimension(self):
         scores = np.array([.2, .8], np.float32)
         np.save(self.trace / 'scores.npy', scores)
-        np.save(self.engine.parent / 'confidence.npy', scores[:, None])
+        np.save(self.replayed / 'confidence.npy', scores[:, None])
         result = self.run_replay(stage='score')
         self.assertEqual(result.returncode, 0, result.stderr)
-        report = json.loads((self.output / 'comparison.json').read_text())
+        report = json.loads(self.output.read_text())
         self.assertTrue(report['passes'])
         self.assertEqual(set(report['outputs']), {'confidence'})
+
+    def test_numeric_failure_and_source_hashes(self):
+        from numeric import file_identity
+        self.refinement_outputs()
+        path = self.replayed / 'trans.npy'
+        np.save(path, np.load(path, allow_pickle=False) + 1)
+        result = self.run_replay()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        report = json.loads(self.output.read_text())
+        self.assertFalse(report['passes'])
+        self.assertEqual(report['outputs']['trans']['files']['replayed'], file_identity(path))
+        self.assertEqual(report['outputs']['trans']['max_abs'], 1)
+
+    def test_pickle_rejection_and_no_clobber(self):
+        self.refinement_outputs()
+        np.save(self.replayed / 'trans.npy', np.array([None], dtype=object))
+        result = self.run_replay()
+        self.assertEqual(result.returncode, 2)
+        self.assertFalse(self.output.exists())
+        self.refinement_outputs()
+        self.assertEqual(self.run_replay().returncode, 0)
+        before = self.output.read_bytes()
+        self.assertEqual(self.run_replay().returncode, 2)
+        self.assertEqual(self.output.read_bytes(), before)
+
+    def test_missing_completion_and_ambiguous_scorer_are_rejected(self):
+        self.refinement_outputs()
+        result = self.run_replay(stage='score')
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('ambiguous scorer output', result.stderr)
+        (self.trace / 'complete').unlink()
+        result = self.run_replay()
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('incomplete trace', result.stderr)
 
 
 if __name__ == '__main__':

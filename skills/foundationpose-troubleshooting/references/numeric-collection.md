@@ -1,10 +1,8 @@
 # Numeric collection and replay
 
-Commands below run from the library repository root:
-
-```bash
-SKILL=skills/foundationpose-troubleshooting
-```
+Commands below run from the library repository root with
+`SKILL=skills/foundationpose-troubleshooting`. This variable only selects the
+installed helper directory; each command performs its separately described step.
 
 ## Save exact API inputs
 
@@ -138,17 +136,26 @@ patch only when final poses and input metrics cannot isolate the problem:
 ```bash
 python3 "$SKILL/scripts/make_trace_patch.py" --output /tmp/fp-numeric.patch
 git apply --check /tmp/fp-numeric.patch
-git apply /tmp/fp-numeric.patch
-./run_dev.sh run --rm build
 ```
 
-Review the patch before using it. The generator validates exact source anchors;
+These commands generate a diff and check applicability without changing source.
+Inspect the full patch, including the tracing header, before applying it.
+The generator validates exact source anchors;
 if a revision differs, adapt the anchors after inspecting its control flow. It
 does not guess or partially edit source. The patch adds one header and hooks in
 `src/foundation_pose.cpp`; ABI and public APIs remain unchanged. Restore just this
 instrumentation after the investigation using `git apply -R --check` then
 `git apply -R /tmp/fp-numeric.patch`, and rebuild. If reversal fails because of
 later edits, resolve the changes explicitly rather than resetting other work.
+
+When instrumentation is within the requested investigation scope, apply the
+reviewed patch in an isolated worktree and rebuild there using the normal build
+container as an unprivileged user:
+
+```bash
+git apply /tmp/fp-numeric.patch
+./run_dev.sh run --rm build
+```
 
 After applying and rebuilding, set these environment variables in the process
 actually loading the instrumented library:
@@ -188,20 +195,38 @@ installation); no Python TensorRT or PyTorch package is needed:
 c++ -std=c++17 -O2 -I/usr/local/cuda/include \
   "$SKILL/assets/replay_network.cpp" -L/usr/local/cuda/lib64 \
   -lnvinfer -lcudart -o /tmp/fp-network-replay
-python3 "$SKILL/scripts/replay_network.py" --trace /path/to/register_pid_counter \
-  --runner /tmp/fp-network-replay --stage refine_0 --engine /path/to/matching_refine.plan --output /tmp/refine-replay
-python3 "$SKILL/scripts/replay_network.py" --trace /path/to/register_pid_counter \
-  --runner /tmp/fp-network-replay --stage score --engine /path/to/matching_score.plan --output /tmp/score-replay
 ```
 
-The helper saves outputs and numeric comparisons against captured raw outputs.
+Run the compiled program explicitly with a trusted local engine from the captured
+run. Each destination directory must be new. The native runner performs inference;
+the Python helper below only compares its saved NPY outputs:
+
+```bash
+/tmp/fp-network-replay /path/to/matching_refine.plan \
+  /path/to/register_pid_counter/refine_0_inputA.npy \
+  /path/to/register_pid_counter/refine_0_inputB.npy /tmp/refine-replay
+python3 "$SKILL/scripts/replay_network.py" --trace /path/to/register_pid_counter \
+  --stage refine_0 --replayed-output /tmp/refine-replay --output /tmp/refine-comparison.json
+/tmp/fp-network-replay /path/to/matching_score.plan \
+  /path/to/register_pid_counter/score_inputA.npy \
+  /path/to/register_pid_counter/score_inputB.npy /tmp/score-replay
+python3 "$SKILL/scripts/replay_network.py" --trace /path/to/register_pid_counter \
+  --stage score --replayed-output /tmp/score-replay --output /tmp/score-comparison.json
+```
+
+The comparison JSON records numeric differences and hashes of both compared
+files. Record the native command, runner build/revision, engine hash, and execution
+environment in the handoff separately; an array comparison cannot attest which
+executable or engine produced the supplied files. The Python helper accepts no
+runner or engine executable argument and does not execute external programs.
 For custom refinement tensor names, pass `--refine-translation-output-name NAME`
 and `--refine-rotation-output-name NAME` matching the captured `RuntimeOptions`
 (defaults: `trans` and `rot`). Output shapes must match the captured layout after
 removing singleton axes: e.g. N×1 scores can match N, but 3×N refinement outputs
 cannot match N×3 merely because their element counts agree.
-A passing replay establishes that these network tensors/engine reproduce the
-saved network outputs; it does not validate the pose, upstream crop, or GT.
+A passing comparison establishes agreement between the saved arrays. Together
+with verified native execution provenance, it supports network-stage reproduction;
+it does not validate the pose, upstream crop, or GT.
 
 All arrays are lossless little-endian float32 NPY, C-order:
 
@@ -234,7 +259,8 @@ scoring. Do not interpret a tracked score of 1 as evidence that tracking succeed
 
 ## Checks for the helper implementation
 
-Run the bundled CPU regression checks after modifying these scripts:
+The separate synthetic regression suite verifies the numeric helpers after edits;
+it does not run an investigation or capture real RGB-D data:
 
 ```bash
 python3 "$SKILL/scripts/test_numeric_tools.py"
