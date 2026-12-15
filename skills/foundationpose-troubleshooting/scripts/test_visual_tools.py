@@ -149,17 +149,31 @@ class VisualTools(unittest.TestCase):
     def test_viewer_is_offline_and_exports_full_mesh(self):
         from build_3d_viewer import build
         class Scripts(HTMLParser):
-            def __init__(self): super().__init__(); self.external = []; self.images = []
+            def __init__(self):
+                super().__init__(); self.external = []; self.images = []; self.notices = []
+                self.in_notices = False
             def handle_starttag(self, tag, attrs):
                 if tag == 'script' and dict(attrs).get('src'): self.external.append(dict(attrs)['src'])
                 if tag == 'img': self.images.append(dict(attrs)['src'])
+                if tag == 'details' and dict(attrs).get('id') == 'third-party-notices': self.in_notices = True
+            def handle_endtag(self, tag):
+                if tag == 'details': self.in_notices = False
+            def handle_data(self, data):
+                if self.in_notices: self.notices.append(data)
         frame = synthetic_frame(); v, f, pose = synthetic_mesh()
         ref = dict(pose=pose, depth_m=render_depth(v, f, pose, frame['K'], (72, 96)), reference_kind='rgb-derived')
         with tempfile.TemporaryDirectory() as td:
             out = Path(td) / 'viewer'
             summary = build(frame, pose, v, f, out, ref)
-            parser = Scripts(); parser.feed((out / 'index.html').read_text())
+            parser = Scripts(); parser.feed((out / 'index.html').read_bytes().decode('utf-8'))
             self.assertEqual(parser.external, [])
+            expected_notices = (SCRIPT.parent / 'assets/plotlyjs/THIRD_PARTY_NOTICES.txt').read_bytes()
+            self.assertTrue((out / 'THIRD_PARTY_NOTICES.txt').read_bytes() == expected_notices,
+                            'Accompanying notices must preserve the upstream text bytes')
+            self.assertTrue(expected_notices.decode('utf-8') in ''.join(parser.notices),
+                            'The complete notice text must remain readable inside the standalone HTML')
+            for component in ('Plotly.js 4.1.1', 'maplibre-gl', 'ieee754', 'native-promise-only'):
+                self.assertTrue(component in expected_notices.decode('utf-8'), f'Missing notices for {component}')
             self.assertEqual(summary['warnings'], [])
             image = np.frombuffer(base64.b64decode(parser.images[0].split(',', 1)[1]), np.uint8)
             overlay = cv2.imdecode(image, cv2.IMREAD_COLOR)
@@ -168,6 +182,32 @@ class VisualTools(unittest.TestCase):
             exported, triangles = load_mesh(out / 'observed_cad.ply', 1)
             np.testing.assert_allclose(exported, transform(v, pose), atol=1e-7)
             np.testing.assert_array_equal(triangles, f)
+
+    @unittest.skipUnless(importlib.util.find_spec('plotly'), 'Plotly is required for viewer generation')
+    def test_viewer_refuses_bundle_without_matching_notices(self):
+        from build_3d_viewer import build
+        frame = synthetic_frame(); v, f, pose = synthetic_mesh()
+        with tempfile.TemporaryDirectory() as td, patch('plotly.offline.get_plotlyjs', return_value='different bundle'):
+            out = Path(td) / 'viewer'
+            with self.assertRaisesRegex(ValueError, 'no matching license notices'):
+                build(frame, pose, v, f, out)
+            self.assertFalse(out.exists())
+
+    @unittest.skipUnless(importlib.util.find_spec('plotly'), 'Plotly is required for viewer generation')
+    def test_viewer_refuses_missing_or_changed_notice_assets(self):
+        from build_3d_viewer import build
+        frame = synthetic_frame(); v, f, pose = synthetic_mesh()
+        with tempfile.TemporaryDirectory() as td:
+            assets = Path(td) / 'assets'; assets.mkdir()
+            out = Path(td) / 'viewer'
+            with patch('build_3d_viewer.NOTICE_DIR', assets):
+                with self.assertRaisesRegex(ValueError, 'missing or unreadable'):
+                    build(frame, pose, v, f, out)
+                (assets / 'sources.json').write_bytes((SCRIPT.parent / 'assets/plotlyjs/sources.json').read_bytes())
+                (assets / 'THIRD_PARTY_NOTICES.txt').write_text('incomplete notices')
+                with self.assertRaisesRegex(ValueError, 'do not match their manifest'):
+                    build(frame, pose, v, f, out)
+                self.assertFalse(out.exists())
 
     @unittest.skipUnless(importlib.util.find_spec('plotly'), 'Plotly is required for viewer generation')
     def test_viewer_preserves_near_plane_cad_with_warning(self):

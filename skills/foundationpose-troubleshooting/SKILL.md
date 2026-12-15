@@ -86,7 +86,7 @@ examples; derived images and tensors can reveal private geometry too.
 | `prepare_bop.py` | Package BOP inputs with existing GT, a visible mask, and reference geometry | Write a new capture directory; does not generate pseudo GT |
 | `analyze_candidates.py` | Attribute an existing registration trace to coverage or ranking | Write CSV/JSON and optional plots |
 | `pseudo_reference.py` | Fit RGB correspondences, render a supplied pose, or prepare depth interventions | Write reference arrays or new replay captures |
-| `build_3d_viewer.py` | Inspect a saved RGB-D frame with posed CAD | Write offline HTML and camera-frame PLY files |
+| `build_3d_viewer.py` | Inspect a saved RGB-D frame with posed CAD; verify bundled license assets against installed Plotly.js | Write offline HTML with embedded notices, a notice text file, and camera-frame PLY files |
 | `replay_capture.py` | Validate or replay an ordered capture manifest | Write evidence; replay imports the selected checkout and loads its native library; Git/GPU queries record provenance |
 | `replay_network.py` | Compare saved native replay outputs against captured tensors | Read NPY arrays and write comparison JSON; does not launch an executable |
 | `make_trace_patch.py` | Generate a numeric instrumentation diff for a known source revision | Read source and header template; write a new patch; never apply it or build code |
@@ -116,8 +116,10 @@ python3 "$SKILL/scripts/build_3d_viewer.py" --help
 ```
 
 Reference fitting/rendering needs NumPy and OpenCV; viewer generation additionally
-needs Plotly. The generated HTML embeds its viewer and displayed geometry, so
-reviewers need only a WebGL browser. These helpers run offline analysis, not FP
+needs the pinned Plotly release. The generated HTML embeds its viewer, displayed
+geometry, and software license notices, so reviewers need only a WebGL browser.
+The viewer reads the bundled `assets/plotlyjs` license evidence and refuses a
+mismatched JavaScript bundle before writing reports. These helpers run offline analysis, not FP
 inference. Full-sequence FP ablations use the existing replay helper.
 
 The public API exposes the final pose and score, not candidate arrays or network

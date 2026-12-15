@@ -10,7 +10,7 @@ From the repository root, using the capture schema in
 [numeric collection](numeric-collection.md):
 
 ```bash
-python3 -m pip install numpy opencv-python plotly
+python3 -m pip install -r "$SKILL/scripts/requirements.txt"
 python3 "$SKILL/scripts/build_3d_viewer.py" \
   --frame /path/to/frame.npz --pose /path/to/estimated_pose.npy \
   --mesh /path/to/part.obj --mesh-unit-scale 1.0 \
@@ -23,10 +23,16 @@ generate the optional reference using the [pseudo-reference workflow](pseudo-ref
 Generation uses CPU geometry and plotting, with no FP/GPU inference. Opening the
 result needs only a modern WebGL browser; the dependency install is for the author.
 
-The helper produces `index.html`, a settings/count summary, and camera-frame PLY
-exports. Open the HTML directly. It embeds Plotly, the displayed point clouds, full
+The helper produces `index.html`, `THIRD_PARTY_NOTICES.txt`, a settings/count summary,
+and camera-frame PLY exports. Open the HTML directly. It embeds Plotly, the displayed point clouds, full
 mesh geometry, poses as transformed geometry, and an RGB silhouette overlay; no
 server, CDN, absolute data path, or external source dataset is needed to view it.
+The HTML includes the software license texts and notices in an expandable section;
+these travel with the report even when only the HTML is shared. The accompanying
+text file contains the same notices. Keep that section intact when sharing reports.
+Generation checks that the installed Plotly.js matches the bundled license evidence
+and stops before writing output if the bundle or notices differ. Install the pinned
+requirements above if your environment uses another Plotly release.
 Zip the output directory to include downloadable PLY files as well. Test a freshly
 extracted copy with networking disabled before sharing. `127.0.0.1` URLs refer to
 each reviewer's own machine and do not share an author's running viewer.

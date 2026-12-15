@@ -8,7 +8,9 @@ no server, CDN, inference, Python installation, or external data is required.
 """
 import argparse
 import base64
+import hashlib
 import html
+import json
 from pathlib import Path
 import cv2
 import numpy as np
@@ -16,10 +18,30 @@ from numeric import file_identity, load_array, load_frame, validate_pose, write_
 from visual_geometry import load_mesh, load_reference, point_cloud, render_depth, transform, write_ply
 
 
+NOTICE_DIR = Path(__file__).resolve().parents[1] / 'assets' / 'plotlyjs'
+
+
+def viewer_notices():
+    """Match the installed browser bundle to the packaged license evidence."""
+    from plotly.offline import get_plotlyjs
+    try:
+        manifest = json.loads((NOTICE_DIR / 'sources.json').read_text(encoding='utf-8'))
+        notices = (NOTICE_DIR / 'THIRD_PARTY_NOTICES.txt').read_bytes()
+    except (OSError, ValueError) as error:
+        raise ValueError('Viewer license assets are missing or unreadable; reinstall the complete skill.') from error
+    if hashlib.sha256(notices).hexdigest() != manifest['notices_sha256']:
+        raise ValueError('Viewer license notices do not match their manifest; reinstall the complete skill.')
+    if hashlib.sha256(get_plotlyjs().encode('utf-8')).hexdigest() != manifest['plotly_js_sha256']:
+        raise ValueError('Installed Plotly.js has no matching license notices. Install scripts/requirements.txt; '
+                         'dependency upgrades require updating assets/plotlyjs first.')
+    return notices.decode('utf-8')
+
+
 def build(frame, estimated_pose, vertices, faces, output, reference=None, region_name='mask',
           stride=2, limits=(0, np.inf), pixel_center_offset=0.0):
     import plotly.graph_objects as go
     from plotly.subplots import make_subplots
+    notices = viewer_notices()
     if region_name not in ('mask', 'scene'):
         raise ValueError('region must be mask or scene')
     if region_name == 'mask' and 'mask' not in frame:
@@ -102,7 +124,7 @@ plot.on('plotly_relayout', event => {
     links = ' · '.join(f'<a href="{name}">{name}</a>' for name, *_ in exports)
     warning_html = ''.join(f'<p class="note"><strong>Warning:</strong> {html.escape(w)}</p>' for w in warnings)
     document = f'''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
-<title>Pose / depth inspection</title><style>body{{font:15px system-ui;margin:24px;color:#243640}}img{{max-width:100%}}label{{margin-right:24px}}.note{{max-width:1100px}}#inspection{{width:100%}}</style>
+<title>Pose / depth inspection</title><style>body{{font:15px system-ui;margin:24px;color:#243640}}img{{max-width:100%}}label{{margin-right:24px}}.note{{max-width:1100px}}#inspection{{width:100%}}#third-party-notices pre{{white-space:pre-wrap;overflow-wrap:anywhere}}</style>
 <h1>Pose / depth inspection</h1><p class="note">Orbit, zoom and pan in the 3D views. Cameras are synchronized. Click legend entries to toggle clouds, CAD and origins.</p>
 <p>{html.escape(counts_text)}. Region: {region_name}; sampling: every {stride} pixels in x/y. Invalid depth is omitted. Coordinates: metres.</p>
 <label>CAD opacity <input id="opacity" type="range" min="0" max="1" value=".35" step=".05"></label>
@@ -111,9 +133,12 @@ plot.on('plotly_relayout', event => {
 <img alt="RGB with projected CAD silhouettes" src="data:image/png;base64,{image}">
 <p class="note">A cloud rendered from this CAD agrees with the reference CAD by construction. This is not independent proof of shape, calibration, or pose accuracy. RGB-derived poses are pseudo references, not measured ground truth. CAD uses neutral shading; projected RGB cloud colors are not CAD texture. Recorded depth is shown before FP preprocessing.</p>
 <p>PLY exports (camera metres): {links}. HTML alone contains the visualization; include these files to share exports too.</p>
+<details id="third-party-notices"><summary>Third-party software licenses and notices</summary>
+<pre>{html.escape(notices)}</pre></details>
 <script>document.getElementById('opacity').oninput=e=>Plotly.restyle('inspection',{{opacity:Number(e.target.value)}},{mesh_traces});
 document.getElementById('point-size').oninput=e=>Plotly.restyle('inspection',{{'marker.size':Number(e.target.value)}},{point_traces});</script></html>'''
     (output / 'index.html').write_text(document, encoding='utf-8')
+    (output / 'THIRD_PARTY_NOTICES.txt').write_bytes(notices.encode('utf-8'))
     write_json(output / 'inspection.json', report)
     return report
 
