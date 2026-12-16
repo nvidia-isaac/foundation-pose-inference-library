@@ -909,6 +909,25 @@ end_header
 """),
 }
 
+# Extra face list properties are legal PLY and are discarded without a range check.
+_PLY_WITH_EXTRA_FACE_LIST = """\
+ply
+format ascii 1.0
+element vertex 4
+property float x
+property float y
+property float z
+element face 1
+property list uchar int vertex_indices
+property list uchar float texcoord
+end_header
+0 0 0
+1 0 0
+0 1 0
+0 0 1
+3 0 1 2 6 -0.5 0 1 0 0 1
+"""
+
 
 class TestMalformedMeshRejected(unittest.TestCase):
     """fp_create must fail cleanly on out-of-range face indices.
@@ -922,22 +941,33 @@ class TestMalformedMeshRejected(unittest.TestCase):
         if _REAL_LIB is None:
             raise unittest.SkipTest("Real C library not loadable (libfoundation_pose.so missing?)")
 
+    @staticmethod
+    def _create(tmp: str, cad: Path) -> Estimator:
+        options = EstimatorOptions(
+            cad_path=cad,
+            refine_model_path=Path(tmp) / "missing_refiner.onnx",
+            score_model_path=Path(tmp) / "missing_scorer.onnx",
+            engine_cache_dir=Path(tmp) / "cache",
+            prepare=False,
+        )
+        return Estimator(options, _REAL_LIB.default_config(), library=_REAL_LIB)
+
     def test_invalid_face_indices_raise(self) -> None:
         for name, (suffix, text) in _BAD_MESHES.items():
             with self.subTest(mesh=name), tempfile.TemporaryDirectory() as tmp:
                 cad = Path(tmp) / f"bad{suffix}"
                 cad.write_text(text)
-                options = EstimatorOptions(
-                    cad_path=cad,
-                    refine_model_path=Path(tmp) / "missing_refiner.onnx",
-                    score_model_path=Path(tmp) / "missing_scorer.onnx",
-                    engine_cache_dir=Path(tmp) / "cache",
-                    prepare=False,
-                )
                 with self.assertRaisesRegex(FoundationPoseError,
                                             r"references vertex|precedes the first vertex"
                                             r"|face index out of range"):
-                    Estimator(options, _REAL_LIB.default_config(), library=_REAL_LIB)
+                    self._create(tmp, cad)
+
+    def test_extra_face_list_property_is_ignored(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cad = Path(tmp) / "extra_list.ply"
+            cad.write_text(_PLY_WITH_EXTRA_FACE_LIST)
+            # Engines load lazily without prepare, so a valid mesh creates the handle.
+            self._create(tmp, cad).close()
 
 
 if __name__ == "__main__":

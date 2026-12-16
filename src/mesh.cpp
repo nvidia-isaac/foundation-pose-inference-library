@@ -445,17 +445,20 @@ void readPlyFace(const PlyElement& element, Mesh& mesh, ReadScalar read_scalar,
   for (const PlyProperty& prop : element.properties) {
     if (prop.is_list) {
       const std::uint32_t count = read_count(prop.count_type);
-      std::vector<std::uint32_t> values(count);
+      if (prop.name != "vertex_indices" && prop.name != "vertex_index") {
+        for (std::uint32_t j = 0; j < count; ++j) {
+          (void)read_scalar(prop.item_type);
+        }
+        continue;
+      }
+      indices.resize(count);
       for (std::uint32_t j = 0; j < count; ++j) {
         const double value = read_scalar(prop.item_type);
         if (!(value >= 0.0 &&
               value <= static_cast<double>(std::numeric_limits<std::uint32_t>::max()))) {
           throw FoundationPoseError("PLY face index out of range: " + std::to_string(value));
         }
-        values[j] = static_cast<std::uint32_t>(value);
-      }
-      if (prop.name == "vertex_indices" || prop.name == "vertex_index") {
-        indices = std::move(values);
+        indices[j] = static_cast<std::uint32_t>(value);
       }
     } else {
       (void)read_scalar(prop.type);
