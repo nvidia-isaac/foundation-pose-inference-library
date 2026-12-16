@@ -514,9 +514,6 @@ void TensorRtRunner::enqueueRefine(const float* rendered,
         delta_rotation + static_cast<std::size_t>(offset) * 3,
         combined_refine_output_.as<float>() + static_cast<std::size_t>(offset) * 6,
         chunk, stream);
-    if (offset + chunk < batch_size) {
-      checkCuda(cudaStreamSynchronize(stream), "cudaStreamSynchronize TensorRT refine chunk");
-    }
   }
 }
 

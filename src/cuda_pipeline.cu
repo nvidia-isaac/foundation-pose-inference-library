@@ -5,6 +5,7 @@
 
 #include "foundation_pose_nvidia/cuda_pipeline.hpp"
 #include "foundation_pose_nvidia/exception.hpp"
+#include "foundation_pose_nvidia/mesh.hpp"
 
 #include <algorithm>
 #include <climits>
@@ -638,6 +639,7 @@ GpuWorkspace::GpuWorkspace(const Config& config, int max_hyp)
 }
 
 void uploadMeshToDevice(const Mesh& mesh, DeviceMesh& dst, cudaStream_t stream) {
+  validateFaceIndices(mesh);
   dst.num_vertices = static_cast<int>(mesh.vertices.size());
   dst.num_faces = static_cast<int>(mesh.faces.size());
   dst.texture_width = mesh.texture_width;

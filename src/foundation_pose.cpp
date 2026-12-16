@@ -319,7 +319,9 @@ PoseEstimate FoundationPose::registerFrame(const std::uint8_t* rgb_u8,
                                            int n_hypotheses) {
   enqueueRegisterFrame(rgb_u8, depth_m, mask_u8, width, height, intrinsics,
                        n_refine, n_hypotheses);
-  return readBestResult();
+  const PoseEstimate estimate = readBestResult();
+  commitPose();
+  return estimate;
 }
 
 void FoundationPose::enqueueRegisterFrame(const std::uint8_t* rgb_u8,
@@ -347,13 +349,14 @@ void FoundationPose::enqueueRegisterFrame(const std::uint8_t* rgb_u8,
                               ") must be divisible by batch_size (" +
                               std::to_string(effective_bs) + ")");
   }
-  // CUDA graph capture cannot record inter-chunk stream synchronization during micro-batching.
+  // Refinement graphs are captured for one TensorRT enqueue per iteration.
   if (config_.capture_cuda_graph && effective_bs < active_hypotheses_) {
     throw FoundationPoseError("capture_cuda_graph is not supported when batch_size (" +
                               std::to_string(effective_bs) + ") < active_hypotheses (" +
                               std::to_string(active_hypotheses_) + ")");
   }
 
+  has_previous_pose_ = false;
   uploadFrameToDevice(rgb_u8, depth_m, mask_u8, width, height, *workspace_,
                       stream_->get());
   runDepthPreprocess(*workspace_, width, height, config_, stream_->get());
@@ -374,7 +377,6 @@ void FoundationPose::enqueueRegisterFrame(const std::uint8_t* rgb_u8,
                          stream_->get());
   copyBestPoseOnDevice(poses, workspace_->best_result.as<DevicePoseResult>(),
                        workspace_->previous_centered_pose.as<float>(), stream_->get());
-  has_previous_pose_ = true;
 }
 
 PoseEstimate FoundationPose::trackFrame(const std::uint8_t* rgb_u8,
@@ -384,7 +386,9 @@ PoseEstimate FoundationPose::trackFrame(const std::uint8_t* rgb_u8,
                                         CameraIntrinsics intrinsics,
                                         int n_refine) {
   enqueueTrackFrame(rgb_u8, depth_m, width, height, intrinsics, n_refine);
-  return readBestResult();
+  const PoseEstimate estimate = readBestResult();
+  commitPose();
+  return estimate;
 }
 
 void FoundationPose::enqueueTrackFrame(const std::uint8_t* rgb_u8,
@@ -399,6 +403,7 @@ void FoundationPose::enqueueTrackFrame(const std::uint8_t* rgb_u8,
     throw FoundationPoseError("No previous pose. Call registerFrame before trackFrame.");
   }
   const int refine_iters = n_refine >= 0 ? n_refine : config_.n_track_iters;
+  has_previous_pose_ = false;
   uploadFrameToDevice(rgb_u8, depth_m, nullptr, width, height, *workspace_,
                       stream_->get());
   runDepthPreprocess(*workspace_, width, height, config_, stream_->get());

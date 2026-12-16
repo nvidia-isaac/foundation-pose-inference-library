@@ -78,6 +78,12 @@ class FoundationPose {
                          CameraIntrinsics intrinsics,
                          int n_refine = -1);
 
+  // The enqueue calls invalidate the tracking seed once they start queuing work, and
+  // the pose they queue seeds the next track only after commitPose(). Call it once
+  // the result of that enqueue has been handed off; a failed register or track
+  // leaves no seed, so tracking needs a new successful register.
+  void commitPose() { has_previous_pose_ = true; }
+
   cudaStream_t stream() const { return stream_->get(); }
   const DevicePoseResult* deviceResult() const {
     return workspace_->best_result.as<DevicePoseResult>();

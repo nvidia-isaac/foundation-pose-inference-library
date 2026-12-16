@@ -126,6 +126,10 @@
  *   return `0` on success and non-zero on failure.
  * - On any failure a human-readable message is written into the caller-provided
  *   `error_buffer` (pass a buffer of a few hundred bytes; may be `NULL` to ignore).
+ * - **Tracking seed:** a register or track (synchronous or async) replaces the
+ *   seed for the next track only when it succeeds. One that fails validation
+ *   leaves the seed unchanged; one that fails after queuing work clears it, so
+ *   the next track fails with "No previous pose" until a register succeeds.
  *
  * @section fp_threading Threading & resources
  *
@@ -340,8 +344,8 @@ FP_API void fp_destroy(fp_handle_t* handle);
  * @brief Register (initial global pose estimate) on one RGB-D frame.
  *
  * Runs the full hypothesis search + refinement + scoring. Requires
- * fp_image_view_t::mask_u8. The result also becomes the seed for subsequent
- * ::fp_track_frame calls.
+ * fp_image_view_t::mask_u8. On success the result also becomes the seed for
+ * subsequent ::fp_track_frame calls (see @ref fp_errors for failures).
  *
  * @param[in]  handle             Estimator handle.
  * @param[in]  image              RGB-D frame with mask and intrinsics.
@@ -381,6 +385,16 @@ FP_API int fp_track_frame(fp_handle_t* handle,
                           char* error_buffer,
                           size_t error_buffer_size);
 
+/** @brief Async submission status: work was enqueued. */
+#define FP_ASYNC_OK 0
+/** @brief Async submission status: the submission failed, and any estimator work
+ *  it enqueued completes before later work on the caller stream. */
+#define FP_ASYNC_FAILED 1
+/** @brief Async submission status: the submission failed and its estimator work
+ *  could neither be ordered before the caller stream nor waited for. Frame and
+ *  result buffers may still be in use until ::fp_synchronize_device succeeds. */
+#define FP_ASYNC_FAILED_WORK_PENDING 2
+
 /**
  * @brief Enqueue register work and a device result on a caller CUDA stream.
  *
@@ -389,14 +403,24 @@ FP_API int fp_track_frame(fp_handle_t* handle,
  * @p device_result visible to subsequent work on @p stream. The function
  * returns after enqueueing; it does not synchronize either stream.
  *
- * Input buffers must remain valid until the caller stream reaches the inserted
- * completion wait. @p device_result must point to CUDA device or managed memory
+ * Image buffers must be CUDA device, managed, or page-locked host memory;
+ * pageable host buffers are rejected because copying them would block
+ * submission. Input buffers must remain valid until the caller stream reaches
+ * the inserted completion wait. @p device_result must point to CUDA device or managed memory
  * on the estimator device. The handle is not thread-safe; calls on one handle
- * must be submitted from one host thread.
+ * must be submitted from one host thread. @p stream must not be capturing a
+ * CUDA graph.
  *
- * @return `0` if submission succeeded, non-zero on immediate validation or
- *         enqueue failure. Runtime GPU failures are observed when the caller
- *         later synchronizes its stream.
+ * A submission can fail after the estimator stream has accepted frame reads or
+ * the result write. The caller stream then still waits for that work, so
+ * draining @p stream is enough before releasing or reusing the buffers. If that
+ * wait cannot be inserted, the call synchronizes the estimator stream before
+ * returning. If neither succeeds, it returns ::FP_ASYNC_FAILED_WORK_PENDING.
+ *
+ * @return ::FP_ASYNC_OK if submission succeeded, ::FP_ASYNC_FAILED on validation
+ *         or enqueue failure, or ::FP_ASYNC_FAILED_WORK_PENDING as above.
+ *         Runtime GPU failures are observed when the caller later synchronizes
+ *         its stream.
  */
 FP_API int fp_register_frame_async(fp_handle_t* handle,
                                    const fp_image_view_t* image,
@@ -411,9 +435,10 @@ FP_API int fp_register_frame_async(fp_handle_t* handle,
  * @brief Enqueue tracking and a device result on a caller CUDA stream.
  *
  * Ordering, lifetime, output-memory, error, and thread-safety semantics match
- * ::fp_register_frame_async. A previously submitted register on the same
+ * ::fp_register_frame_async. A register successfully submitted on the same
  * handle is sufficient to seed tracking; stream/event ordering preserves the
- * dependency without host synchronization.
+ * dependency without host synchronization. A failed submission follows the
+ * tracking-seed rule in @ref fp_errors.
  */
 FP_API int fp_track_frame_async(fp_handle_t* handle,
                                 const fp_image_view_t* image,

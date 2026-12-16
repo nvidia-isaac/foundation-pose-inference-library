@@ -103,9 +103,35 @@ void validateDeviceResult(const fp_handle& handle,
   }
 }
 
+// CUDA synchronizes the stream before copying from pageable host memory, which
+// would make submission wait for the caller stream.
+void validateAsyncImage(const fp_image_view_t& image) {
+  for (const void* buffer : {static_cast<const void*>(image.rgb_u8),
+                             static_cast<const void*>(image.depth_m),
+                             static_cast<const void*>(image.mask_u8)}) {
+    if (buffer == nullptr) {
+      continue;
+    }
+    cudaPointerAttributes attributes{};
+    const cudaError_t status = cudaPointerGetAttributes(&attributes, buffer);
+    if (status != cudaSuccess) {
+      cudaGetLastError();
+    }
+    if (status != cudaSuccess || attributes.type == cudaMemoryTypeUnregistered) {
+      throw FoundationPoseError(
+          "Async frame buffers must be CUDA device, managed, or page-locked host memory");
+    }
+  }
+}
+
 cudaStream_t beginAsync(fp_handle& handle, fp_cuda_stream_t caller_stream) {
   checkCuda(cudaSetDevice(handle.device_id), "cudaSetDevice");
   cudaStream_t caller = static_cast<cudaStream_t>(caller_stream);
+  cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+  checkCuda(cudaStreamIsCapturing(caller, &capture), "cudaStreamIsCapturing");
+  if (capture != cudaStreamCaptureStatusNone) {
+    throw FoundationPoseError("Async submission does not support capturing caller streams");
+  }
   checkCuda(cudaEventRecord(handle.caller_ready, caller),
             "cudaEventRecord caller ready");
   checkCuda(cudaStreamWaitEvent(handle.estimator->stream(), handle.caller_ready, 0),
@@ -126,10 +152,35 @@ void finishAsync(fp_handle& handle,
             "cudaStreamWaitEvent caller output");
 }
 
-void finishFailedAsync(fp_handle& handle, cudaStream_t caller_stream) noexcept {
-  if (cudaEventRecord(handle.estimator_done, handle.estimator->stream()) == cudaSuccess) {
-    cudaStreamWaitEvent(caller_stream, handle.estimator_done, 0);
+// Ensures estimator work from a failed submission cannot outlive the caller's view
+// of its buffers. Returns the async status and appends any recovery detail to
+// @p message.
+int finishFailedAsync(fp_handle& handle, cudaStream_t caller_stream,
+                      std::string& message) noexcept {
+  cudaError_t status = cudaEventRecord(handle.estimator_done, handle.estimator->stream());
+  if (status == cudaSuccess) {
+    status = cudaStreamWaitEvent(caller_stream, handle.estimator_done, 0);
   }
+  if (status == cudaSuccess) {
+    return FP_ASYNC_FAILED;
+  }
+  cudaGetLastError();
+  const cudaError_t sync_status = cudaStreamSynchronize(handle.estimator->stream());
+  cudaGetLastError();
+  try {
+    message += std::format("; caller stream completion wait failed: {}",
+                           cudaGetErrorString(status));
+    if (sync_status == cudaSuccess) {
+      message += "; the estimator stream was synchronized before returning";
+    } else {
+      message += std::format(
+          "; estimator stream synchronization failed: {}; frame and result buffers "
+          "may still be in use until fp_synchronize_device succeeds",
+          cudaGetErrorString(sync_status));
+    }
+  } catch (...) {
+  }
+  return sync_status == cudaSuccess ? FP_ASYNC_FAILED : FP_ASYNC_FAILED_WORK_PENDING;
 }
 
 Config toConfig(const fp_config_t* input) {
@@ -494,20 +545,26 @@ int fp_register_frame_async(fp_handle_t* handle,
     }
     checkCuda(cudaSetDevice(handle->device_id), "cudaSetDevice");
     validateDeviceResult(*handle, device_result);
+    validateAsyncImage(*image);
     caller_stream = beginAsync(*handle, stream);
     bridge_started = true;
     handle->estimator->enqueueRegisterFrame(
         image->rgb_u8, image->depth_m, image->mask_u8, image->width,
         image->height, makeIntrinsics(*image), n_refine, n_hypotheses);
     finishAsync(*handle, device_result, caller_stream);
+    handle->estimator->commitPose();
     writeError(error_buffer, error_buffer_size, "");
-    return 0;
+    return FP_ASYNC_OK;
   } catch (const std::exception& e) {
-    if (bridge_started) {
-      finishFailedAsync(*handle, caller_stream);
+    std::string message;
+    try {
+      message = e.what();
+    } catch (...) {
     }
-    writeError(error_buffer, error_buffer_size, e.what());
-    return 1;
+    const int status =
+        bridge_started ? finishFailedAsync(*handle, caller_stream, message) : FP_ASYNC_FAILED;
+    writeError(error_buffer, error_buffer_size, message);
+    return status;
   }
 }
 
@@ -526,20 +583,26 @@ int fp_track_frame_async(fp_handle_t* handle,
     }
     checkCuda(cudaSetDevice(handle->device_id), "cudaSetDevice");
     validateDeviceResult(*handle, device_result);
+    validateAsyncImage(*image);
     caller_stream = beginAsync(*handle, stream);
     bridge_started = true;
     handle->estimator->enqueueTrackFrame(
         image->rgb_u8, image->depth_m, image->width, image->height,
         makeIntrinsics(*image), n_refine);
     finishAsync(*handle, device_result, caller_stream);
+    handle->estimator->commitPose();
     writeError(error_buffer, error_buffer_size, "");
-    return 0;
+    return FP_ASYNC_OK;
   } catch (const std::exception& e) {
-    if (bridge_started) {
-      finishFailedAsync(*handle, caller_stream);
+    std::string message;
+    try {
+      message = e.what();
+    } catch (...) {
     }
-    writeError(error_buffer, error_buffer_size, e.what());
-    return 1;
+    const int status =
+        bridge_started ? finishFailedAsync(*handle, caller_stream, message) : FP_ASYNC_FAILED;
+    writeError(error_buffer, error_buffer_size, message);
+    return status;
   }
 }
 

@@ -75,9 +75,32 @@ synchronization, and both poses/scores are checked against the synchronous
 baseline. This covers both directions of the per-handle event bridge.
 
 Error paths are checked too: a `NULL` handle, image, or `device_result`, a
-host-memory or other-GPU `device_result` (skipped on single-GPU machines), and
-track before register must fail with a message. After that last failure, an
-async register on the same handle and stream must still match the baseline.
+host-memory or other-GPU `device_result` (skipped on single-GPU machines),
+pageable host frame buffers, and track before register must fail with a
+message. After that last failure, an async register on the same handle and
+stream must still match the baseline.
+
+Finally, a micro-batched estimator (`n_hypotheses=252`, `batch_size=42`)
+submits an async register while a host callback holds the caller stream. The
+submission must return before the stream is released, and its result must be
+bit-identical to a synchronous register on the same estimator. The gated
+register runs one refine iteration (`FP_GATED_REFINE_ITERS`) because work
+queued behind the held stream fills CUDA's launch queue, and a full queue makes
+kernel launches block.
+
+Failed submissions are checked with a CUDA runtime shim that the test builds and
+preloads (it re-executes itself with `LD_PRELOAD`, so `cc` must be available).
+When the caller-stream completion wait cannot be inserted, the call must
+synchronize the estimator stream and return `FP_ASYNC_FAILED`, with the result
+already complete when read from an unrelated stream. When estimator
+synchronization also fails, it must return `FP_ASYNC_FAILED_WORK_PENDING`, and
+the result must be valid after `fp_synchronize_device`. A capturing caller
+stream must be rejected.
+
+The same shim checks the tracking-seed rule. After an async register or track
+whose output handoff fails, or a synchronous register whose readback fails, the
+next track must fail with "No previous pose". A submission rejected before it
+queues work, such as the capturing-stream case, must keep the committed seed.
 
 ```bash
 ./run_dev.sh run --rm test tests/test_device_input.py
@@ -99,7 +122,7 @@ system python (not the /opt/bench venv):
 ## `test_python_wrapper.py`
 
 Regression tests for the Python wrapper (`python/src/foundation_pose_nvidia`).
-Covers four memory/safety properties using `unittest.mock` — **no GPU or real
+Covers these properties using `unittest.mock` — **no GPU or real
 model files required** for the main suite:
 
 - **Exception-safety**: `fp_destroy` is called when `_prepare` raises during
@@ -112,6 +135,9 @@ model files required** for the main suite:
   dangling pointer in `ImageView.k_row_major`.
 - **Finalizer**: `Estimator.__del__` calls `close()` so GPU handles are
   released even when the caller forgets `close()` or a `with` block.
+- **ABI compatibility**: `FPLibrary` loads a library that exports only the
+  synchronous API, so `Estimator` and the group API still work, while
+  `supports_async` is false and `require_async()` names the missing symbols.
 
 **Run inside the benchmark container (no GPU required for the mock suite):**
 

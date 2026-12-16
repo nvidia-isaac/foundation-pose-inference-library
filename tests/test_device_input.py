@@ -20,7 +20,11 @@ from __future__ import annotations
 import argparse
 import ctypes as C
 import os
+import subprocess
 import sys
+import tempfile
+import threading
+import time
 from pathlib import Path
 
 import numpy as np
@@ -30,6 +34,103 @@ import run_benchmark as rb  # noqa: E402
 
 CUDA_MEMCPY_HOST_TO_DEVICE = 1
 CUDA_MEMCPY_DEVICE_TO_HOST = 2
+CUDA_STREAM_NON_BLOCKING = 1
+CUDA_STREAM_CAPTURE_MODE_RELAXED = 2
+FP_ASYNC_FAILED = 1
+FP_ASYNC_FAILED_WORK_PENDING = 2
+HOST_FN = C.CFUNCTYPE(None, C.c_void_p)
+STREAM_GATE_TIMEOUT_SEC = 60.0
+# Work queued behind a held stream counts against CUDA's launch queue, which blocks
+# kernel launches when full; one refine iteration keeps the gated submission within it.
+GATED_REFINE_ITERS = int(os.environ.get("FP_GATED_REFINE_ITERS", "1"))
+
+
+FAULT_SHIM_SOURCE = r"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
+
+typedef int (*wait_fn)(void*, void*, unsigned int);
+typedef int (*sync_fn)(void*);
+
+static void* fail_wait_stream = 0;
+static int fail_wait_armed = 0;
+static int fail_sync_armed = 0;
+
+/* libcudart is usually loaded RTLD_LOCAL, where RTLD_NEXT cannot see it. */
+static void* real_symbol(const char* name) {
+  static const char* const libraries[] = {"libcudart.so.13", "libcudart.so.12", "libcudart.so"};
+  void* symbol = dlsym(RTLD_NEXT, name);
+  for (unsigned i = 0; !symbol && i < sizeof(libraries) / sizeof(libraries[0]); ++i) {
+    void* library = dlopen(libraries[i], RTLD_LAZY | RTLD_NOLOAD);
+    if (library) symbol = dlsym(library, name);
+  }
+  return symbol;
+}
+
+void fp_fault_arm_wait(void* wait_stream) {
+  fail_wait_stream = wait_stream;
+  fail_wait_armed = 1;
+}
+
+void fp_fault_arm_sync(void) {
+  fail_sync_armed = 1;
+}
+
+void fp_fault_disarm(void) {
+  fail_wait_armed = 0;
+  fail_sync_armed = 0;
+}
+
+int cudaStreamWaitEvent(void* stream, void* event, unsigned int flags) {
+  static wait_fn real = 0;
+  if (!real) real = (wait_fn)real_symbol("cudaStreamWaitEvent");
+  if (fail_wait_armed && stream == fail_wait_stream) return 801; /* cudaErrorNotSupported */
+  return real(stream, event, flags);
+}
+
+int cudaStreamSynchronize(void* stream) {
+  static sync_fn real = 0;
+  if (!real) real = (sync_fn)real_symbol("cudaStreamSynchronize");
+  if (fail_sync_armed) return 801;
+  return real(stream);
+}
+"""
+FAULT_SHIM_ENV = "FP_TEST_FAULT_SHIM"
+
+
+def reexec_with_fault_shim() -> None:
+    """Re-run this script with a CUDA runtime fault-injection shim preloaded."""
+    if os.environ.get(FAULT_SHIM_ENV):
+        return
+    build_dir = Path(tempfile.mkdtemp(prefix="fp_fault_shim_"))
+    source = build_dir / "fault_shim.c"
+    shim = build_dir / "libfp_fault_shim.so"
+    source.write_text(FAULT_SHIM_SOURCE)
+    subprocess.run(["cc", "-shared", "-fPIC", "-O2", "-o", str(shim), str(source), "-ldl"],
+                   check=True)
+    env = dict(os.environ)
+    env[FAULT_SHIM_ENV] = str(shim)
+    env["LD_PRELOAD"] = ":".join(filter(None, [str(shim), env.get("LD_PRELOAD")]))
+    os.execve(sys.executable, [sys.executable, *sys.argv], env)
+
+
+class StreamGate:
+    """Host callback that holds a CUDA stream until released.
+
+    The timeout bounds the wait so a submission that blocks on the gated stream
+    fails the test instead of deadlocking it.
+    """
+
+    def __init__(self) -> None:
+        self.opened = threading.Event()
+        self.timed_out = False
+        self.callback = HOST_FN(self._wait)
+
+    def _wait(self, _user_data) -> None:
+        self.timed_out = not self.opened.wait(STREAM_GATE_TIMEOUT_SEC)
+
+    def open(self) -> None:
+        self.opened.set()
 
 
 class Cuda:
@@ -56,6 +157,12 @@ class Cuda:
         self.rt.cudaStreamDestroy.argtypes = [C.c_void_p]
         self.rt.cudaGetDeviceCount.argtypes = [C.POINTER(C.c_int)]
         self.rt.cudaSetDevice.argtypes = [C.c_int]
+        self.rt.cudaLaunchHostFunc.argtypes = [C.c_void_p, HOST_FN, C.c_void_p]
+        self.rt.cudaStreamCreateWithFlags.argtypes = [C.POINTER(C.c_void_p), C.c_uint]
+        self.rt.cudaMemset.argtypes = [C.c_void_p, C.c_int, C.c_size_t]
+        self.rt.cudaStreamBeginCapture.argtypes = [C.c_void_p, C.c_int]
+        self.rt.cudaStreamEndCapture.argtypes = [C.c_void_p, C.POINTER(C.c_void_p)]
+        self.rt.cudaGraphDestroy.argtypes = [C.c_void_p]
         self.allocations: list[C.c_void_p] = []
         self.streams: list[C.c_void_p] = []
 
@@ -102,6 +209,41 @@ class Cuda:
 
     def synchronize(self, stream: C.c_void_p) -> None:
         self.check(self.rt.cudaStreamSynchronize(stream), "cudaStreamSynchronize")
+
+    def create_nonblocking_stream(self) -> C.c_void_p:
+        stream = C.c_void_p()
+        self.check(self.rt.cudaStreamCreateWithFlags(C.byref(stream), CUDA_STREAM_NON_BLOCKING),
+                   "cudaStreamCreateWithFlags")
+        self.streams.append(stream)
+        return stream
+
+    def clear(self, ptr: C.c_void_p, size: int) -> None:
+        self.check(self.rt.cudaMemset(ptr, 0, size), "cudaMemset")
+
+    def read_result(self, d_result: C.c_void_p, stream: C.c_void_p) -> rb.PoseResult:
+        """Copy a device result on @p stream without waiting for other streams."""
+        result = rb.PoseResult()
+        self.copy_async(C.byref(result), d_result, C.sizeof(result),
+                        CUDA_MEMCPY_DEVICE_TO_HOST, stream)
+        self.synchronize(stream)
+        return result
+
+    def begin_capture(self, stream: C.c_void_p) -> None:
+        self.check(self.rt.cudaStreamBeginCapture(stream, CUDA_STREAM_CAPTURE_MODE_RELAXED),
+                   "cudaStreamBeginCapture")
+
+    def end_capture(self, stream: C.c_void_p) -> None:
+        graph = C.c_void_p()
+        self.check(self.rt.cudaStreamEndCapture(stream, C.byref(graph)), "cudaStreamEndCapture")
+        if graph:
+            self.rt.cudaGraphDestroy(graph)
+
+    def gate_stream(self, stream: C.c_void_p) -> "StreamGate":
+        """Block @p stream until the returned gate opens (or its timeout expires)."""
+        gate = StreamGate()
+        self.check(self.rt.cudaLaunchHostFunc(stream, gate.callback, None),
+                   "cudaLaunchHostFunc")
+        return gate
 
     def free_all(self) -> None:
         for stream in self.streams:
@@ -158,13 +300,23 @@ def expect_failure(rc: int, err, expected: str, what: str) -> None:
     print(f"error path ok: {what}")
 
 
+def expect_no_seed(lib, handle, view, err, what: str) -> None:
+    """A track after a failed register/track must not reuse an older pose."""
+    result = rb.PoseResult()
+    rc = lib.fp_track_frame(handle, C.byref(view), -1, C.byref(result), err, len(err))
+    expect_failure(rc, err, "No previous pose", f"track after {what}")
+
+
 def pose_of(result: rb.PoseResult) -> np.ndarray:
     return np.array(result.pose_row_major, dtype=np.float32).reshape(4, 4)
 
 
 def main() -> int:
     args = parse_args()
+    reexec_with_fault_shim()
     lib = rb.load_library(Path(args.library) if args.library else None)
+    lib.fp_synchronize_device.argtypes = [C.c_char_p, C.c_size_t]
+    lib.fp_synchronize_device.restype = C.c_int
     lib.fp_register_frame_async.argtypes = [
         C.c_void_p, C.POINTER(rb.ImageView), C.c_int, C.c_int,
         C.c_void_p, C.c_void_p, C.c_char_p, C.c_size_t,
@@ -315,6 +467,12 @@ def main() -> int:
     rc = lib.fp_track_frame_async(
         handle, C.byref(async_trk_view), -1, C.byref(host_result), stream, err, len(err))
     expect_failure(rc, err, "CUDA device or managed memory", "track into host memory")
+    rc = lib.fp_register_frame_async(
+        handle, C.byref(host_reg), -1, -1, d_result, stream, err, len(err))
+    expect_failure(rc, err, "page-locked host memory", "register from pageable host frame")
+    rc = lib.fp_track_frame_async(
+        handle, C.byref(host_trk), -1, d_result, stream, err, len(err))
+    expect_failure(rc, err, "page-locked host memory", "track from pageable host frame")
     if cuda.device_count() > 1:
         d_other_result = cuda.alloc_on(1, C.sizeof(rb.PoseResult))
         rc = lib.fp_register_frame_async(
@@ -342,6 +500,134 @@ def main() -> int:
     assert recovered.score == host_reg_score
     assert recovered_delta == 0.0
     lib.fp_destroy(fresh)
+
+    # --- Micro-batched async register must return without waiting for the caller stream. ---
+    chunked_config = rb.Config()
+    C.memmove(C.byref(chunked_config), C.byref(config), C.sizeof(config))
+    chunked_config.n_hypotheses, chunked_config.batch_size = 252, 42
+    chunked = lib.fp_create(C.byref(opt), C.byref(chunked_config), err, len(err))
+    assert chunked, f"fp_create (batch_size=42) failed: {err.value.decode()}"
+    chunked = C.c_void_p(chunked)
+    rc = lib.fp_prepare(chunked, chunked_config.n_hypotheses, err, len(err))
+    assert rc == 0, f"fp_prepare (batch_size=42) failed: {err.value.decode()}"
+    rc = lib.fp_register_frame(chunked, C.byref(dev_reg), GATED_REFINE_ITERS, -1,
+                               C.byref(result), err, len(err))
+    assert rc == 0, f"micro-batched register failed: {err.value.decode()}"
+    chunked_pose, chunked_score = pose_of(result), result.score
+    print(f"register: micro-batched score={chunked_score:.6f}")
+
+    gate = cuda.gate_stream(stream)
+    submit_start = time.monotonic()
+    rc = lib.fp_register_frame_async(
+        chunked, C.byref(async_reg_view), GATED_REFINE_ITERS, -1, d_result, stream, err,
+        len(err))
+    submit_sec = time.monotonic() - submit_start
+    gate_held = not gate.timed_out
+    gate.open()
+    assert rc == 0, f"micro-batched async register failed: {err.value.decode()}"
+    assert gate_held, (
+        f"micro-batched async register blocked on the caller stream ({submit_sec:.1f}s)")
+    chunked_async = rb.PoseResult()
+    cuda.copy_async(C.byref(chunked_async), d_result, C.sizeof(chunked_async),
+                    CUDA_MEMCPY_DEVICE_TO_HOST, stream)
+    cuda.synchronize(stream)
+    chunked_delta = np.abs(pose_of(chunked_async) - chunked_pose).max()
+    print(f"async:   micro-batched register submitted in {submit_sec * 1e3:.1f} ms "
+          f"with the caller stream held, delta={chunked_delta:.2e}")
+    assert chunked_async.score == chunked_score
+    assert chunked_delta == 0.0
+    lib.fp_destroy(chunked)
+
+    # --- Failed submissions must not leave estimator work unordered behind the caller. ---
+    fault = C.CDLL(os.environ[FAULT_SHIM_ENV])
+    fault.fp_fault_arm_wait.argtypes = [C.c_void_p]
+    fault.fp_fault_arm_sync.argtypes = []
+    fault.fp_fault_disarm.argtypes = []
+    probe = cuda.create_nonblocking_stream()
+
+    # The caller wait fails, so the estimator stream is synchronized before returning:
+    # its result is complete when read from an unrelated non-blocking stream.
+    cuda.clear(d_result, C.sizeof(rb.PoseResult))
+    fault.fp_fault_arm_wait(stream)
+    rc = lib.fp_register_frame_async(
+        handle, C.byref(async_reg_view), -1, -1, d_result, stream, err, len(err))
+    fault.fp_fault_disarm()
+    message = err.value.decode()
+    assert rc == FP_ASYNC_FAILED, f"expected FP_ASYNC_FAILED, got {rc}: {message}"
+    assert "estimator stream was synchronized" in message, message
+    quiesced = cuda.read_result(d_result, probe)
+    quiesced_delta = np.abs(pose_of(quiesced) - host_reg_pose).max()
+    print(f"error path ok: caller wait failure synchronizes the estimator "
+          f"(delta={quiesced_delta:.2e})")
+    assert quiesced.score == host_reg_score
+    assert quiesced_delta == 0.0
+    expect_no_seed(lib, handle, host_trk, err, "async register whose output handoff failed")
+
+    # Neither the caller wait nor the estimator synchronization succeeds: the status says
+    # the buffers are still in use, and fp_synchronize_device is the recovery signal.
+    cuda.clear(d_result, C.sizeof(rb.PoseResult))
+    fault.fp_fault_arm_wait(stream)
+    fault.fp_fault_arm_sync()
+    rc = lib.fp_register_frame_async(
+        handle, C.byref(async_reg_view), -1, -1, d_result, stream, err, len(err))
+    fault.fp_fault_disarm()
+    message = err.value.decode()
+    assert rc == FP_ASYNC_FAILED_WORK_PENDING, (
+        f"expected FP_ASYNC_FAILED_WORK_PENDING, got {rc}: {message}")
+    assert "fp_synchronize_device" in message, message
+    rc = lib.fp_synchronize_device(err, len(err))
+    assert rc == 0, f"fp_synchronize_device failed: {err.value.decode()}"
+    recovered = cuda.read_result(d_result, probe)
+    recovered_delta = np.abs(pose_of(recovered) - host_reg_pose).max()
+    print(f"error path ok: pending work reported, recovered after fp_synchronize_device "
+          f"(delta={recovered_delta:.2e})")
+    assert recovered.score == host_reg_score
+    assert recovered_delta == 0.0
+    expect_no_seed(lib, handle, host_trk, err, "async register with pending work")
+
+    # A rejected submission that queued no work leaves the committed seed in place.
+    rc = lib.fp_register_frame(handle, C.byref(host_reg), -1, -1, C.byref(result), err, len(err))
+    assert rc == 0, f"host register failed: {err.value.decode()}"
+    capture_stream = cuda.create_stream()
+    cuda.begin_capture(capture_stream)
+    try:
+        rc = lib.fp_register_frame_async(
+            handle, C.byref(async_reg_view), -1, -1, d_result, capture_stream, err, len(err))
+    finally:
+        cuda.end_capture(capture_stream)
+    assert rc == FP_ASYNC_FAILED, f"expected FP_ASYNC_FAILED, got {rc}"
+    expect_failure(rc, err, "capturing caller streams", "register on a capturing stream")
+    rc = lib.fp_track_frame(handle, C.byref(host_trk), -1, C.byref(result), err, len(err))
+    assert rc == 0, f"track after a rejected submission failed: {err.value.decode()}"
+    seed_delta = np.abs(pose_of(result) - host_trk_pose).max()
+    print(f"seed ok:  rejected submission kept the committed seed (delta={seed_delta:.2e})")
+    assert seed_delta == 0.0
+
+    # Synchronous register whose readback fails must not seed tracking either.
+    fault.fp_fault_arm_sync()
+    rc = lib.fp_register_frame(handle, C.byref(host_reg), -1, -1, C.byref(result), err, len(err))
+    fault.fp_fault_disarm()
+    expect_failure(rc, err, "cudaStreamSynchronize", "register whose readback fails")
+    rc = lib.fp_synchronize_device(err, len(err))
+    assert rc == 0, f"fp_synchronize_device failed: {err.value.decode()}"
+    expect_no_seed(lib, handle, host_trk, err, "register whose readback failed")
+
+    # Async track whose output handoff fails clears the seed it advanced.
+    rc = lib.fp_register_frame(handle, C.byref(host_reg), -1, -1, C.byref(result), err, len(err))
+    assert rc == 0, f"host register failed: {err.value.decode()}"
+    fault.fp_fault_arm_wait(stream)
+    rc = lib.fp_track_frame_async(
+        handle, C.byref(async_trk_view), -1, d_result, stream, err, len(err))
+    fault.fp_fault_disarm()
+    assert rc == FP_ASYNC_FAILED, f"expected FP_ASYNC_FAILED, got {rc}: {err.value.decode()}"
+    expect_no_seed(lib, handle, host_trk, err, "async track whose output handoff failed")
+
+    # A successful register restores tracking.
+    rc = lib.fp_register_frame(handle, C.byref(host_reg), -1, -1, C.byref(result), err, len(err))
+    assert rc == 0, f"host register failed: {err.value.decode()}"
+    rc = lib.fp_track_frame(handle, C.byref(host_trk), -1, C.byref(result), err, len(err))
+    assert rc == 0, f"track after a successful register failed: {err.value.decode()}"
+    assert np.abs(pose_of(result) - host_trk_pose).max() == 0.0
 
     lib.fp_destroy(handle)
     cuda.free_all()

@@ -22,7 +22,9 @@ import numpy as np
 # ---------------------------------------------------------------------------
 sys.path.insert(0, str(Path(__file__).parent.parent / "python" / "src"))
 
+from foundation_pose_nvidia.bindings import _library
 from foundation_pose_nvidia.bindings._ctypes_types import Config, ImageView
+from foundation_pose_nvidia.bindings._library import FPLibrary
 from foundation_pose_nvidia.core.estimator import Estimator
 from foundation_pose_nvidia.core.frame import RgbdFrame
 from foundation_pose_nvidia.core.options import EstimatorOptions
@@ -552,6 +554,54 @@ class TestBugNoDelFinalizer(unittest.TestCase):
 
 
 # ===========================================================================
+# FPLibrary must load native libraries that predate the async API
+# ===========================================================================
+
+class TestLibraryWithoutAsyncSymbols(unittest.TestCase):
+    """A library exporting only the synchronous ABI must still initialize."""
+
+    FAKE_PATH = Path("/fake/libfoundation_pose_nvidia.so")
+
+    def _load(self, cdll: MagicMock) -> FPLibrary:
+        with patch.object(_library, "resolve_library_path", return_value=self.FAKE_PATH), \
+                patch.object(_library.C, "CDLL", return_value=cdll):
+            return FPLibrary(print_build_info=False)
+
+    def _sync_only_cdll(self) -> MagicMock:
+        cdll = _make_fake_cdll()
+        del cdll.fp_register_frame_async
+        del cdll.fp_track_frame_async
+        return cdll
+
+    def test_sync_only_library_supports_register_track_and_group_api(self):
+        library = self._load(self._sync_only_cdll())
+        self.assertFalse(library.supports_async)
+
+        estimator = Estimator(_make_options(), Config(), library=library)
+        rgb, depth, mask, K = _make_arrays()
+        estimator.register((rgb, depth, mask, K))
+        estimator.track((rgb, depth, K))
+        estimator.close()
+        library.cdll.fp_register_frame.assert_called_once()
+        library.cdll.fp_track_frame.assert_called_once()
+
+        library.bind_group_api(2)
+
+    def test_sync_only_library_diagnoses_async_requirement(self):
+        library = self._load(self._sync_only_cdll())
+        with self.assertRaisesRegex(FoundationPoseError,
+                                    "fp_register_frame_async, fp_track_frame_async"):
+            library.require_async()
+
+    def test_async_library_binds_async_symbols(self):
+        library = self._load(_make_fake_cdll())
+        self.assertTrue(library.supports_async)
+        library.require_async()
+        self.assertIs(library.cdll.fp_register_frame_async.restype, C.c_int)
+        self.assertIs(library.cdll.fp_track_frame_async.restype, C.c_int)
+
+
+# ===========================================================================
 # Helpers for sanity / VRAM tests
 # ===========================================================================
 
@@ -813,6 +863,81 @@ class TestSanityVRAMLeak(unittest.TestCase):
             f"VRAM grew by {delta_mb} MiB after 2 destroy() cycles — possible leak. "
             f"Baseline: {baseline_mb} MiB, after: {after_mb} MiB.",
         )
+
+
+# ===========================================================================
+# Malformed meshes must be rejected before any GPU upload
+# ===========================================================================
+
+_CUBE_VERTICES = _CUBE_OBJ.split("f ", 1)[0]
+
+_BAD_MESHES: dict[str, tuple[str, str]] = {
+    "obj_index_past_end": (".obj", _CUBE_VERTICES + "f 1 2 3\nf 1 2 9\n"),
+    "obj_relative_index_before_start": (".obj", _CUBE_VERTICES + "f 1 2 3\nf -9 1 2\n"),
+    "ply_index_past_end": (".ply", """\
+ply
+format ascii 1.0
+element vertex 4
+property float x
+property float y
+property float z
+element face 2
+property list uchar int vertex_indices
+end_header
+0 0 0
+1 0 0
+0 1 0
+0 0 1
+3 0 1 2
+3 0 1 4
+"""),
+    "ply_negative_index": (".ply", """\
+ply
+format ascii 1.0
+element vertex 4
+property float x
+property float y
+property float z
+element face 1
+property list uchar int vertex_indices
+end_header
+0 0 0
+1 0 0
+0 1 0
+0 0 1
+3 0 -1 2
+"""),
+}
+
+
+class TestMalformedMeshRejected(unittest.TestCase):
+    """fp_create must fail cleanly on out-of-range face indices.
+
+    The mesh is loaded before the TensorRT engines, so the model paths never
+    need to exist; reaching the engine stage would itself be a failure.
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        if _REAL_LIB is None:
+            raise unittest.SkipTest("Real C library not loadable (libfoundation_pose.so missing?)")
+
+    def test_invalid_face_indices_raise(self) -> None:
+        for name, (suffix, text) in _BAD_MESHES.items():
+            with self.subTest(mesh=name), tempfile.TemporaryDirectory() as tmp:
+                cad = Path(tmp) / f"bad{suffix}"
+                cad.write_text(text)
+                options = EstimatorOptions(
+                    cad_path=cad,
+                    refine_model_path=Path(tmp) / "missing_refiner.onnx",
+                    score_model_path=Path(tmp) / "missing_scorer.onnx",
+                    engine_cache_dir=Path(tmp) / "cache",
+                    prepare=False,
+                )
+                with self.assertRaisesRegex(FoundationPoseError,
+                                            r"references vertex|precedes the first vertex"
+                                            r"|face index out of range"):
+                    Estimator(options, _REAL_LIB.default_config(), library=_REAL_LIB)
 
 
 if __name__ == "__main__":

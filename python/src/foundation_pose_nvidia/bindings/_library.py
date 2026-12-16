@@ -17,6 +17,8 @@ from foundation_pose_nvidia.bindings._ctypes_types import (
 from foundation_pose_nvidia.bindings._loader import resolve_library_path
 from foundation_pose_nvidia.exceptions import FoundationPoseError
 
+_ASYNC_SYMBOLS = ("fp_register_frame_async", "fp_track_frame_async")
+
 
 class FPLibrary:
     """Low-level bindings to libfoundation_pose_nvidia.so."""
@@ -32,6 +34,19 @@ class FPLibrary:
     def cdll(self) -> C.CDLL:
         """Raw ctypes handle for advanced callers (e.g. group API tests)."""
         return self._lib
+
+    @property
+    def supports_async(self) -> bool:
+        """Whether the loaded library exports fp_register_frame_async/fp_track_frame_async."""
+        return self._supports_async
+
+    def require_async(self) -> None:
+        """Raise if the loaded library predates the stream-ordered async API."""
+        if not self._supports_async:
+            missing = [name for name in _ASYNC_SYMBOLS if not hasattr(self._lib, name)]
+            raise FoundationPoseError(
+                f"{self.path} does not export {', '.join(missing)}; "
+                "the async API needs a library built with stream-ordered register/track")
 
     @property
     def build_info(self) -> str:
@@ -128,6 +143,16 @@ class FPLibrary:
             C.c_size_t,
         ]
         lib.fp_track_frame.restype = C.c_int
+        lib.fp_synchronize_device.argtypes = [C.c_char_p, C.c_size_t]
+        lib.fp_synchronize_device.restype = C.c_int
+        lib.fp_build_info.argtypes = []
+        lib.fp_build_info.restype = C.c_char_p
+        self._supports_async = all(hasattr(lib, name) for name in _ASYNC_SYMBOLS)
+        if self._supports_async:
+            self._bind_async()
+
+    def _bind_async(self) -> None:
+        lib = self._lib
         lib.fp_register_frame_async.argtypes = [
             C.c_void_p,
             C.POINTER(ImageView),
@@ -149,10 +174,6 @@ class FPLibrary:
             C.c_size_t,
         ]
         lib.fp_track_frame_async.restype = C.c_int
-        lib.fp_synchronize_device.argtypes = [C.c_char_p, C.c_size_t]
-        lib.fp_synchronize_device.restype = C.c_int
-        lib.fp_build_info.argtypes = []
-        lib.fp_build_info.restype = C.c_char_p
 
 
 def load_library(path: Path | str | None = None, *, print_build_info: bool = True) -> FPLibrary:
