@@ -55,12 +55,39 @@ class FoundationPose {
                              int n_refine = -1,
                              int n_hypotheses = -1);
 
+  void enqueueRegisterFrame(const std::uint8_t* rgb_u8,
+                            const float* depth_m,
+                            const std::uint8_t* mask_u8,
+                            int width,
+                            int height,
+                            CameraIntrinsics intrinsics,
+                            int n_refine = -1,
+                            int n_hypotheses = -1);
+
   PoseEstimate trackFrame(const std::uint8_t* rgb_u8,
                           const float* depth_m,
                           int width,
                           int height,
                           CameraIntrinsics intrinsics,
                           int n_refine = -1);
+
+  void enqueueTrackFrame(const std::uint8_t* rgb_u8,
+                         const float* depth_m,
+                         int width,
+                         int height,
+                         CameraIntrinsics intrinsics,
+                         int n_refine = -1);
+
+  // The enqueue calls invalidate the tracking seed once they start queuing work, and
+  // the pose they queue seeds the next track only after commitPose(). Call it once
+  // the result of that enqueue has been handed off; a failed register or track
+  // leaves no seed, so tracking needs a new successful register.
+  void commitPose() { has_previous_pose_ = true; }
+
+  cudaStream_t stream() const { return stream_->get(); }
+  const DevicePoseResult* deviceResult() const {
+    return workspace_->best_result.as<DevicePoseResult>();
+  }
 
   const PreprocessedMesh& mesh() const { return mesh_; }
   const Config& config() const { return config_; }

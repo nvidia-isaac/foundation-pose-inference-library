@@ -6,6 +6,7 @@
 #include "foundation_pose_nvidia/c_api.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstring>
 #include <exception>
 #include <format>
@@ -30,9 +31,24 @@ using foundation_pose_nvidia::Mat4f;
 using foundation_pose_nvidia::ModelFreeReferenceView;
 using foundation_pose_nvidia::RuntimeOptions;
 using foundation_pose_nvidia::TensorrtPrecision;
+using foundation_pose_nvidia::checkCuda;
 
 struct fp_handle {
   std::unique_ptr<FoundationPose> estimator;
+  int device_id = 0;
+  cudaEvent_t caller_ready = nullptr;
+  cudaEvent_t estimator_done = nullptr;
+
+  ~fp_handle() {
+    cudaSetDevice(device_id);
+    estimator.reset();
+    if (caller_ready != nullptr) {
+      cudaEventDestroy(caller_ready);
+    }
+    if (estimator_done != nullptr) {
+      cudaEventDestroy(estimator_done);
+    }
+  }
 };
 
 struct fp_group {
@@ -41,6 +57,9 @@ struct fp_group {
 };
 
 namespace {
+
+static_assert(sizeof(fp_pose_result_t) ==
+              offsetof(foundation_pose_nvidia::DevicePoseResult, index));
 
 void writeError(char* buffer, size_t size, std::string_view message) {
   if (buffer == nullptr || size == 0) {
@@ -53,6 +72,115 @@ void writeError(char* buffer, size_t size, std::string_view message) {
 
 std::string strOrEmpty(const char* value) {
   return value == nullptr ? std::string{} : std::string(value);
+}
+
+void initializeHandle(fp_handle& handle, int device_id) {
+  handle.device_id = device_id;
+  checkCuda(cudaSetDevice(device_id), "cudaSetDevice");
+  checkCuda(cudaEventCreateWithFlags(&handle.caller_ready, cudaEventDisableTiming),
+            "cudaEventCreate caller ready");
+  checkCuda(cudaEventCreateWithFlags(&handle.estimator_done, cudaEventDisableTiming),
+            "cudaEventCreate estimator done");
+}
+
+void validateDeviceResult(const fp_handle& handle,
+                          const fp_pose_result_t* device_result) {
+  if (device_result == nullptr) {
+    throw FoundationPoseError("device_result is required");
+  }
+  cudaPointerAttributes attributes{};
+  const cudaError_t status = cudaPointerGetAttributes(&attributes, device_result);
+  if (status != cudaSuccess) {
+    cudaGetLastError();
+    throw FoundationPoseError("device_result must point to CUDA device or managed memory");
+  }
+  if (attributes.type != cudaMemoryTypeDevice &&
+      attributes.type != cudaMemoryTypeManaged) {
+    throw FoundationPoseError("device_result must point to CUDA device or managed memory");
+  }
+  if (attributes.device != handle.device_id) {
+    throw FoundationPoseError("device_result must be allocated on the estimator device");
+  }
+}
+
+// CUDA synchronizes the stream before copying from pageable host memory, which
+// would make submission wait for the caller stream. Tracking never reads the mask.
+void validateAsyncImage(const fp_image_view_t& image, bool uses_mask) {
+  for (const void* buffer : {static_cast<const void*>(image.rgb_u8),
+                             static_cast<const void*>(image.depth_m),
+                             uses_mask ? static_cast<const void*>(image.mask_u8) : nullptr}) {
+    if (buffer == nullptr) {
+      continue;
+    }
+    cudaPointerAttributes attributes{};
+    const cudaError_t status = cudaPointerGetAttributes(&attributes, buffer);
+    if (status != cudaSuccess) {
+      cudaGetLastError();
+    }
+    if (status != cudaSuccess || attributes.type == cudaMemoryTypeUnregistered) {
+      throw FoundationPoseError(
+          "Async frame buffers must be CUDA device, managed, or page-locked host memory");
+    }
+  }
+}
+
+cudaStream_t beginAsync(fp_handle& handle, fp_cuda_stream_t caller_stream) {
+  checkCuda(cudaSetDevice(handle.device_id), "cudaSetDevice");
+  cudaStream_t caller = static_cast<cudaStream_t>(caller_stream);
+  cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+  checkCuda(cudaStreamIsCapturing(caller, &capture), "cudaStreamIsCapturing");
+  if (capture != cudaStreamCaptureStatusNone) {
+    throw FoundationPoseError("Async submission does not support capturing caller streams");
+  }
+  checkCuda(cudaEventRecord(handle.caller_ready, caller),
+            "cudaEventRecord caller ready");
+  checkCuda(cudaStreamWaitEvent(handle.estimator->stream(), handle.caller_ready, 0),
+            "cudaStreamWaitEvent estimator input");
+  return caller;
+}
+
+void finishAsync(fp_handle& handle,
+                 fp_pose_result_t* device_result,
+                 cudaStream_t caller_stream) {
+  checkCuda(cudaMemcpyAsync(device_result, handle.estimator->deviceResult(),
+                            sizeof(*device_result), cudaMemcpyDefault,
+                            handle.estimator->stream()),
+            "cudaMemcpyAsync device result");
+  checkCuda(cudaEventRecord(handle.estimator_done, handle.estimator->stream()),
+            "cudaEventRecord estimator done");
+  checkCuda(cudaStreamWaitEvent(caller_stream, handle.estimator_done, 0),
+            "cudaStreamWaitEvent caller output");
+}
+
+// Ensures estimator work from a failed submission cannot outlive the caller's view
+// of its buffers. Returns the async status and appends any recovery detail to
+// @p message.
+int finishFailedAsync(fp_handle& handle, cudaStream_t caller_stream,
+                      std::string& message) noexcept {
+  cudaError_t status = cudaEventRecord(handle.estimator_done, handle.estimator->stream());
+  if (status == cudaSuccess) {
+    status = cudaStreamWaitEvent(caller_stream, handle.estimator_done, 0);
+  }
+  if (status == cudaSuccess) {
+    return FP_ASYNC_FAILED;
+  }
+  cudaGetLastError();
+  const cudaError_t sync_status = cudaStreamSynchronize(handle.estimator->stream());
+  cudaGetLastError();
+  try {
+    message += std::format("; caller stream completion wait failed: {}",
+                           cudaGetErrorString(status));
+    if (sync_status == cudaSuccess) {
+      message += "; the estimator stream was synchronized before returning";
+    } else {
+      message += std::format(
+          "; estimator stream synchronization failed: {}; frame and result buffers "
+          "may still be in use until fp_synchronize_device succeeds",
+          cudaGetErrorString(sync_status));
+    }
+  } catch (...) {
+  }
+  return sync_status == cudaSuccess ? FP_ASYNC_FAILED : FP_ASYNC_FAILED_WORK_PENDING;
 }
 
 Config toConfig(const fp_config_t* input) {
@@ -295,6 +423,7 @@ fp_handle_t* fp_create(const fp_create_options_t* options,
         FoundationPose::createFromCadFile(options->cad_path,
                                           toRuntimeOptions(*options),
                                           toConfig(config)));
+    initializeHandle(*handle, options->device_id);
     writeError(error_buffer, error_buffer_size, "");
     return handle.release();
   } catch (const std::exception& e) {
@@ -325,6 +454,7 @@ fp_handle_t* fp_create_model_free(const fp_reference_image_view_t* references,
     handle->estimator = std::make_unique<FoundationPose>(
         FoundationPose::createFromReferenceImages(views, toRuntimeOptions(*options),
                                                   toConfig(config)));
+    initializeHandle(*handle, options->device_id);
     writeError(error_buffer, error_buffer_size, "");
     return handle.release();
   } catch (const std::exception& e) {
@@ -399,6 +529,83 @@ int fp_track_frame(fp_handle_t* handle,
   }
 }
 
+int fp_register_frame_async(fp_handle_t* handle,
+                            const fp_image_view_t* image,
+                            int n_refine,
+                            int n_hypotheses,
+                            fp_pose_result_t* device_result,
+                            fp_cuda_stream_t stream,
+                            char* error_buffer,
+                            size_t error_buffer_size) {
+  cudaStream_t caller_stream = nullptr;
+  bool bridge_started = false;
+  try {
+    if (handle == nullptr || handle->estimator == nullptr || image == nullptr) {
+      throw FoundationPoseError("Invalid handle or image");
+    }
+    checkCuda(cudaSetDevice(handle->device_id), "cudaSetDevice");
+    validateDeviceResult(*handle, device_result);
+    validateAsyncImage(*image, true);
+    caller_stream = beginAsync(*handle, stream);
+    bridge_started = true;
+    handle->estimator->enqueueRegisterFrame(
+        image->rgb_u8, image->depth_m, image->mask_u8, image->width,
+        image->height, makeIntrinsics(*image), n_refine, n_hypotheses);
+    finishAsync(*handle, device_result, caller_stream);
+    handle->estimator->commitPose();
+    writeError(error_buffer, error_buffer_size, "");
+    return FP_ASYNC_OK;
+  } catch (const std::exception& e) {
+    std::string message;
+    try {
+      message = e.what();
+    } catch (...) {
+    }
+    const int status =
+        bridge_started ? finishFailedAsync(*handle, caller_stream, message) : FP_ASYNC_FAILED;
+    writeError(error_buffer, error_buffer_size, message);
+    return status;
+  }
+}
+
+int fp_track_frame_async(fp_handle_t* handle,
+                         const fp_image_view_t* image,
+                         int n_refine,
+                         fp_pose_result_t* device_result,
+                         fp_cuda_stream_t stream,
+                         char* error_buffer,
+                         size_t error_buffer_size) {
+  cudaStream_t caller_stream = nullptr;
+  bool bridge_started = false;
+  try {
+    if (handle == nullptr || handle->estimator == nullptr || image == nullptr) {
+      throw FoundationPoseError("Invalid handle or image");
+    }
+    checkCuda(cudaSetDevice(handle->device_id), "cudaSetDevice");
+    validateDeviceResult(*handle, device_result);
+    validateAsyncImage(*image, false);
+    caller_stream = beginAsync(*handle, stream);
+    bridge_started = true;
+    handle->estimator->enqueueTrackFrame(
+        image->rgb_u8, image->depth_m, image->width, image->height,
+        makeIntrinsics(*image), n_refine);
+    finishAsync(*handle, device_result, caller_stream);
+    handle->estimator->commitPose();
+    writeError(error_buffer, error_buffer_size, "");
+    return FP_ASYNC_OK;
+  } catch (const std::exception& e) {
+    std::string message;
+    try {
+      message = e.what();
+    } catch (...) {
+    }
+    const int status =
+        bridge_started ? finishFailedAsync(*handle, caller_stream, message) : FP_ASYNC_FAILED;
+    writeError(error_buffer, error_buffer_size, message);
+    return status;
+  }
+}
+
 fp_group_t* fp_group_create(const fp_create_options_t* objects,
                             size_t object_count,
                             const fp_config_t* config,
@@ -420,6 +627,7 @@ fp_group_t* fp_group_create(const fp_create_options_t* objects,
           FoundationPose::createFromCadFile(objects[i].cad_path,
                                             toRuntimeOptions(objects[i]),
                                             toConfig(config)));
+      initializeHandle(*handle, objects[i].device_id);
       group->handles.push_back(std::move(handle));
       group->device_ids.push_back(objects[i].device_id);
     }
@@ -538,7 +746,7 @@ int fp_synchronize_device(char* error_buffer, size_t error_buffer_size) {
 }
 
 const char* fp_build_info(void) {
-  return "foundation-pose nvidia-wide (CUDA 12 / TensorRT 10 FP32 / nvdiffrast CUDA)";
+  return "foundation-pose nvidia-wide (CUDA / TensorRT 10 selectable precision / built-in CUDA rasterizer)";
 }
 
 }  // extern "C"

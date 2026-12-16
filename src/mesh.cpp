@@ -114,6 +114,20 @@ void loadPngTexture(const std::filesystem::path& path, Mesh& mesh) {
   }
 }
 
+void checkFaceIndices(const Mesh& mesh, const std::string& context) {
+  const std::size_t vertex_count = mesh.vertices.size();
+  for (std::size_t i = 0; i < mesh.faces.size(); ++i) {
+    for (const std::uint32_t idx : mesh.faces[i]) {
+      if (idx >= vertex_count) {
+        throw FoundationPoseError(context + ": face " + std::to_string(i) +
+                                 " references vertex " + std::to_string(idx) +
+                                 " but the mesh has " + std::to_string(vertex_count) +
+                                 " vertices");
+      }
+    }
+  }
+}
+
 void stripTrailingCr(std::string& line) {
   if (!line.empty() && line.back() == '\r') {
     line.pop_back();
@@ -125,7 +139,11 @@ std::uint32_t resolveIndex(int idx, std::size_t count) {
     return static_cast<std::uint32_t>(idx - 1);
   }
   if (idx < 0) {
-    return static_cast<std::uint32_t>(static_cast<int>(count) + idx);
+    if (static_cast<std::size_t>(-static_cast<long long>(idx)) > count) {
+      throw FoundationPoseError("OBJ relative index " + std::to_string(idx) +
+                               " precedes the first vertex");
+    }
+    return static_cast<std::uint32_t>(static_cast<long long>(count) + idx);
   }
   throw FoundationPoseError("OBJ indices are 1-based; got index 0");
 }
@@ -191,6 +209,7 @@ Mesh loadObj(const std::filesystem::path& path) {
   if (mesh.vertices.empty() || mesh.faces.empty()) {
     throw FoundationPoseError("OBJ mesh has no usable vertices/faces: " + path.string());
   }
+  checkFaceIndices(mesh, "OBJ mesh " + path.string());
   computeVertexNormals(mesh);
   return mesh;
 }
@@ -426,12 +445,20 @@ void readPlyFace(const PlyElement& element, Mesh& mesh, ReadScalar read_scalar,
   for (const PlyProperty& prop : element.properties) {
     if (prop.is_list) {
       const std::uint32_t count = read_count(prop.count_type);
-      std::vector<std::uint32_t> values(count);
-      for (std::uint32_t j = 0; j < count; ++j) {
-        values[j] = static_cast<std::uint32_t>(read_scalar(prop.item_type));
+      if (prop.name != "vertex_indices" && prop.name != "vertex_index") {
+        for (std::uint32_t j = 0; j < count; ++j) {
+          (void)read_scalar(prop.item_type);
+        }
+        continue;
       }
-      if (prop.name == "vertex_indices" || prop.name == "vertex_index") {
-        indices = std::move(values);
+      indices.resize(count);
+      for (std::uint32_t j = 0; j < count; ++j) {
+        const double value = read_scalar(prop.item_type);
+        if (!(value >= 0.0 &&
+              value <= static_cast<double>(std::numeric_limits<std::uint32_t>::max()))) {
+          throw FoundationPoseError("PLY face index out of range: " + std::to_string(value));
+        }
+        indices[j] = static_cast<std::uint32_t>(value);
       }
     } else {
       (void)read_scalar(prop.type);
@@ -542,6 +569,7 @@ Mesh loadPly(const std::filesystem::path& path) {
   if (mesh.vertices.empty() || mesh.faces.empty()) {
     throw FoundationPoseError("PLY mesh has no usable vertices/faces: " + path.string());
   }
+  checkFaceIndices(mesh, "PLY mesh " + path.string());
   if (const bool normals_valid =
           mesh.normals.size() == mesh.vertices.size() &&
           std::ranges::any_of(mesh.normals,
@@ -586,13 +614,14 @@ Mesh loadMesh(const std::filesystem::path& path) {
                            "'. Expected .obj or .ply");
 }
 
+void validateFaceIndices(const Mesh& mesh) {
+  checkFaceIndices(mesh, "Mesh");
+}
+
 void computeVertexNormals(Mesh& mesh) {
+  validateFaceIndices(mesh);
   mesh.normals.assign(mesh.vertices.size(), Vec3f{});
   for (const auto& f : mesh.faces) {
-    if (f[0] >= mesh.vertices.size() || f[1] >= mesh.vertices.size() ||
-        f[2] >= mesh.vertices.size()) {
-      continue;
-    }
     const Vec3f a = mesh.vertices[f[0]];
     const Vec3f b = mesh.vertices[f[1]];
     const Vec3f c = mesh.vertices[f[2]];
@@ -613,6 +642,7 @@ PreprocessedMesh preprocessMesh(const Mesh& mesh, const Config& config) {
   if (mesh.vertices.size() < 4 || mesh.faces.empty()) {
     throw FoundationPoseError("Mesh must contain at least four vertices and one face");
   }
+  validateFaceIndices(mesh);
 
   Vec3f min_v{std::numeric_limits<float>::max(),
               std::numeric_limits<float>::max(),
