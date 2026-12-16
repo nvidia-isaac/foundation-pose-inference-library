@@ -104,11 +104,11 @@ void validateDeviceResult(const fp_handle& handle,
 }
 
 // CUDA synchronizes the stream before copying from pageable host memory, which
-// would make submission wait for the caller stream.
-void validateAsyncImage(const fp_image_view_t& image) {
+// would make submission wait for the caller stream. Tracking never reads the mask.
+void validateAsyncImage(const fp_image_view_t& image, bool uses_mask) {
   for (const void* buffer : {static_cast<const void*>(image.rgb_u8),
                              static_cast<const void*>(image.depth_m),
-                             static_cast<const void*>(image.mask_u8)}) {
+                             uses_mask ? static_cast<const void*>(image.mask_u8) : nullptr}) {
     if (buffer == nullptr) {
       continue;
     }
@@ -545,7 +545,7 @@ int fp_register_frame_async(fp_handle_t* handle,
     }
     checkCuda(cudaSetDevice(handle->device_id), "cudaSetDevice");
     validateDeviceResult(*handle, device_result);
-    validateAsyncImage(*image);
+    validateAsyncImage(*image, true);
     caller_stream = beginAsync(*handle, stream);
     bridge_started = true;
     handle->estimator->enqueueRegisterFrame(
@@ -583,7 +583,7 @@ int fp_track_frame_async(fp_handle_t* handle,
     }
     checkCuda(cudaSetDevice(handle->device_id), "cudaSetDevice");
     validateDeviceResult(*handle, device_result);
-    validateAsyncImage(*image);
+    validateAsyncImage(*image, false);
     caller_stream = beginAsync(*handle, stream);
     bridge_started = true;
     handle->estimator->enqueueTrackFrame(

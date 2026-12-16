@@ -451,6 +451,15 @@ def main() -> int:
     assert async_trk.score == 1.0
     assert async_trk_delta == 0.0
 
+    # Tracking ignores the mask, so a pageable host mask left on the view is not rejected.
+    host_mask_ptr = mask.ctypes.data_as(C.c_void_p)
+    retained_trk_view = make_view(w, h, d_async_rgb2, d_async_depth2, host_mask_ptr, k2)
+    rc = lib.fp_track_frame_async(
+        handle, C.byref(retained_trk_view), -1, d_result, stream, err, len(err))
+    assert rc == 0, f"async track with pageable mask failed: {err.value.decode()}"
+    cuda.synchronize(stream)
+    print("async track with pageable host mask: OK")
+
     # --- Async API error paths: rejected submissions return non-zero with a message. ---
     rc = lib.fp_register_frame_async(
         None, C.byref(async_reg_view), -1, -1, d_result, stream, err, len(err))
@@ -473,6 +482,10 @@ def main() -> int:
     rc = lib.fp_track_frame_async(
         handle, C.byref(host_trk), -1, d_result, stream, err, len(err))
     expect_failure(rc, err, "page-locked host memory", "track from pageable host frame")
+    pageable_mask_view = make_view(w, h, d_async_rgb, d_async_depth, host_mask_ptr, k)
+    rc = lib.fp_register_frame_async(
+        handle, C.byref(pageable_mask_view), -1, -1, d_result, stream, err, len(err))
+    expect_failure(rc, err, "page-locked host memory", "register with pageable host mask")
     if cuda.device_count() > 1:
         d_other_result = cuda.alloc_on(1, C.sizeof(rb.PoseResult))
         rc = lib.fp_register_frame_async(

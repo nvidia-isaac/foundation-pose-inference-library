@@ -76,9 +76,11 @@ baseline. This covers both directions of the per-handle event bridge.
 
 Error paths are checked too: a `NULL` handle, image, or `device_result`, a
 host-memory or other-GPU `device_result` (skipped on single-GPU machines),
-pageable host frame buffers, and track before register must fail with a
-message. After that last failure, an async register on the same handle and
-stream must still match the baseline.
+pageable host frame buffers (including a pageable mask on register), and track
+before register must fail with a message. After that last failure, an async
+register on the same handle and stream must still match the baseline. Async
+track must accept a view whose device RGB-D comes with a pageable host mask,
+since tracking ignores the mask.
 
 Finally, a micro-batched estimator (`n_hypotheses=252`, `batch_size=42`)
 submits an async register while a host callback holds the caller stream. The

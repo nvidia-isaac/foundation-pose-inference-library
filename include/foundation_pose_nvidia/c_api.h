@@ -403,9 +403,10 @@ FP_API int fp_track_frame(fp_handle_t* handle,
  * @p device_result visible to subsequent work on @p stream. The function
  * returns after enqueueing; it does not synchronize either stream.
  *
- * Image buffers must be CUDA device, managed, or page-locked host memory;
- * pageable host buffers are rejected because copying them would block
- * submission. Input buffers must remain valid until the caller stream reaches
+ * Image buffers that the call reads must be CUDA device, managed, or
+ * page-locked host memory; pageable host buffers are rejected because copying
+ * them would block submission. Tracking ignores @c mask_u8, so it is not
+ * checked there. Input buffers must remain valid until the caller stream reaches
  * the inserted completion wait. @p device_result must point to CUDA device or managed memory
  * on the estimator device. The handle is not thread-safe; calls on one handle
  * must be submitted from one host thread. @p stream must not be capturing a
