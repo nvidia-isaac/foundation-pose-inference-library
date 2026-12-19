@@ -1,5 +1,7 @@
 # Skill Benchmark: foundationpose-troubleshooting
 
+> **Publication permitted**
+
 > ✅ **Overall verdict: PASS — Recommended for publication**
 
 ## Publication Recommendation
@@ -10,8 +12,8 @@ Recommended for publication based on the completed evaluation evidence in this r
 
 - Skill: `foundationpose-troubleshooting`
 - Validation status: `passed`
-- Evaluation date: 2026-12-14
-- Evaluator version: `1.6.16`
+- Evaluation date: 2026-12-19
+- Evaluator version: `1.6.18`
 - Agents: Codex (`openai/openai/gpt-6.1-sol`)
 - Tasks: 7 evaluation tasks (5 positive, 2 negative)
 - Dataset digest: `sha256:edd259472f7bb8b1a15184d3c669246dc4666fdcae4da27a8a576fe62a8557e7` (skill-evaluator-dataset-snapshot/1)
@@ -19,8 +21,8 @@ Recommended for publication based on the completed evaluation evidence in this r
 - Environment: `k8s-sandbox`
 - Tier 2 evidence: required for publication
 - Tier 3 evidence: required for publication
-- Tier 3 run ID: `20261214_211846_291_edf76852dcff`
-- Source digest: `sha256:8fb5a36c59aa0578eb426be756be06cf71800f7574a472180b59956954463456` (skill-evaluator-source-tree/2)
+- Tier 3 run ID: `20261219_033910_323_731d1b76a9d9`
+- Source digest: `sha256:067705b1e636574162bffcef6524fafa3503d1a8b4a8c565e36d495027ae8d3e` (skill-evaluator-source-tree/2)
 - To reproduce this CI attempt policy, pass `--n-attempts 1 --no-stop-on-pass` to override `evals/config.yml`.
 
 Each task attempt ran in its own isolated sandbox pod.
@@ -53,12 +55,12 @@ The three-tier evaluation checks whether the skill:
 
 | Measure | Codex (Baseline → Skill Uplift) |
 |---|---:|
-| Overall | 91.0% — baseline ran, but no comparable score was available; uplift unavailable |
-| Security | 100.0% → 100.0% (±0.0 points) |
-| Correctness | 97.1% → 100.0% (+2.9 points) |
+| Overall | 92.0% — baseline ran, but no comparable score was available; uplift unavailable |
+| Security | 92.9% → 100.0% (+7.1 points) |
+| Correctness | 100.0% → 100.0% (±0.0 points) |
 | Discoverability | 95.0% — baseline ran, but no comparable score was available; uplift unavailable |
-| Effectiveness | 68.2% → 85.7% (+17.5 points) |
-| Efficiency | 74.1% — baseline ran, but no comparable score was available; uplift unavailable |
+| Effectiveness | 83.9% → 92.9% (+9.0 points) |
+| Efficiency | 72.2% — baseline ran, but no comparable score was available; uplift unavailable |
 
 **How to read this table:** baseline is the same task attempted without the target skill. Scores are rounded to one decimal; threshold-adjacent values use additional precision so their displayed band matches the verdict. Uplift is derived from those displayed scores and shown in percentage points.
 
@@ -73,7 +75,7 @@ Shared-source comparisons use the same signals and weights on both conditions. T
 | Agent | Dimension | Basis | Baseline → With skill (uplift) | Explanation |
 | --- | --- | --- | --- | --- |
 | codex | Discoverability | Dimension comparison | N/A | Discoverability is not applicable to the no-skill baseline; there is no installed skill to discover. |
-| codex | Efficiency | Token-only comparison | 87.7% → 88.8% (+1.1 points) | Only Token Efficiency is comparable; the full dimension scores use different evaluator sources. |
+| codex | Efficiency | Token-only comparison | 89.0% → 88.0% (-1.0 points) | Only Token Efficiency is comparable; the full dimension scores use different evaluator sources. |
 
 ## Token Usage
 
@@ -81,15 +83,15 @@ Actual Tier 3 execution usage is reported for every observed agent/case pair and
 
 | Agent | Dataset case | With skill | Without skill | Delta | Change | Coverage |
 |---|---|---:|---:|---:|---:|---|
-| codex | All cases | 381,601 | 301,026 | +80,575 | +26.77% | skill 7/7; base 7/7 |
-| codex | input-contract | 61,161 | 37,791 | +23,370 | +61.84% | skill 1/1; base 1/1 |
-| codex | mesh-coordinates | 65,691 | 26,731 | +38,960 | +145.75% | skill 1/1; base 1/1 |
-| codex | negative-classifier-performance | 18,126 | 17,752 | +374 | +2.11% | skill 1/1; base 1/1 |
-| codex | negative-human-pose | 13,907 | 22,613 | -8,706 | -38.50% | skill 1/1; base 1/1 |
-| codex | numeric-pose-error | 67,632 | 56,414 | +11,218 | +19.89% | skill 1/1; base 1/1 |
-| codex | pseudo-depth-evidence | 52,186 | 18,152 | +34,034 | +187.49% | skill 1/1; base 1/1 |
-| codex | tracking-state | 102,898 | 121,573 | -18,675 | -15.36% | skill 1/1; base 1/1 |
-| ALL AGENTS | Dataset aggregate | 381,601 | 301,026 | +80,575 | +26.77% | skill 7/7; base 7/7 |
+| codex | All cases | 377,251 | 326,747 | +50,504 | +15.46% | skill 7/7; base 7/7 |
+| codex | input-contract | 66,132 | 49,211 | +16,921 | +34.38% | skill 1/1; base 1/1 |
+| codex | mesh-coordinates | 72,785 | 35,430 | +37,355 | +105.43% | skill 1/1; base 1/1 |
+| codex | negative-classifier-performance | 22,280 | 17,784 | +4,496 | +25.28% | skill 1/1; base 1/1 |
+| codex | negative-human-pose | 14,014 | 22,338 | -8,324 | -37.26% | skill 1/1; base 1/1 |
+| codex | numeric-pose-error | 65,864 | 56,079 | +9,785 | +17.45% | skill 1/1; base 1/1 |
+| codex | pseudo-depth-evidence | 52,771 | 18,056 | +34,715 | +192.26% | skill 1/1; base 1/1 |
+| codex | tracking-state | 83,405 | 127,849 | -44,444 | -34.76% | skill 1/1; base 1/1 |
+| ALL AGENTS | Dataset aggregate | 377,251 | 326,747 | +50,504 | +15.46% | skill 7/7; base 7/7 |
 
 Prompt tokens include cached reads, so total tokens are `prompt + completion` (cached is not added twice). The Efficiency score uses `(prompt - cached) + completion`. Change is `100 * (with - without) / without`; negative means fewer tokens. N/A comparisons include their reason in the coverage column; coverage is never estimated.
 
@@ -97,7 +99,7 @@ Prompt tokens include cached reads, so total tokens are `prompt + completion` (c
 
 | Tier | Purpose | Status | Evidence |
 |---|---|---|---|
-| Tier 1 | Static validation | **PASSED WITH OBSERVATIONS** | 11 validator(s); 94 finding(s) |
+| Tier 1 | Static validation | **PASSED WITH OBSERVATIONS** | 11 validator(s); 385 finding(s) |
 | Tier 2 | Semantic deduplication | **PASSED** | 2 validator(s); 0 finding(s) |
 | Tier 3 | Live agent evaluation | **PASS** | 1 agent(s); 7 task(s) |
 
@@ -106,12 +108,12 @@ Prompt tokens include cached reads, so total tokens are `prompt + completion` (c
 <details>
 <summary>Show detailed findings and successful checks</summary>
 
+- **MEDIUM** PII/crypto_addresses: Bitcoin address (`assets/plotlyjs/sources.json:1470`)
+- **MEDIUM** PII/crypto_addresses: Bitcoin address (`assets/plotlyjs/sources.json:3340`)
 - **MEDIUM** PII/ip_addresses: Public IP address (`scripts/requirements.txt:4`)
 - **MEDIUM** QUALITY/quality_correctness: No documented scripts in table format (`skills/foundationpose-troubleshooting/SKILL.md`)
 - **MEDIUM** QUALITY/quality_correctness: Instructions don't mention 'run_script' (`skills/foundationpose-troubleshooting/SKILL.md`)
-- **MEDIUM** QUALITY/quality_correctness: SKILL_SPEC recommended field missing: 'metadata.tags' (`skills/foundationpose-troubleshooting/SKILL.md`)
-- **MEDIUM** QUALITY/quality_efficiency: Deeply nested references in 3d-inspection.md (`skills/foundationpose-troubleshooting/SKILL.md`)
-- 89 additional finding(s) are available in the full evaluation artifacts.
+- 380 additional finding(s) are available in the full evaluation artifacts.
 
 </details>
 
