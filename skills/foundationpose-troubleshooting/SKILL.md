@@ -1,6 +1,6 @@
 ---
 name: foundationpose-troubleshooting
-description: Troubleshoot foundation-pose-inference-library pose, input, calibration, or numerical issues with independent modules and examples. Each file implements only its named part. numeric-collection.md examples save exact RGB-D inputs to new local NPZ capture files; numeric.py inspects/compares arrays; geometry modules load/project meshes; mesh_metrics.py computes pose/mesh errors; prepare_bop.py prepares captures; analyze_candidates.py analyzes saved candidate coverage/ranking; pseudo_reference.py fits/renders references; build_3d_viewer.py visualizes; replay_capture.py replays captures; replay_network.py compares saved outputs; test modules and unittest discovery run the bundled synthetic regression suite. Optional documented native steps generate/apply reviewed instrumentation patches, rebuild the library, and compile/run CUDA/TensorRT replay to write tensors in a new output directory. Select the component needed for the investigation.
+description: Troubleshoot foundation-pose-inference-library pose, input, calibration, or numerical issues. Components and examples perform separate steps. numeric-collection.md covers local NPZ capture/export, analysis, inference replay with CAD/models, optional instrumentation/build/tracing, native tensor replay/output comparison, and tests. numeric.py inspects/compares arrays; geometry modules load/project meshes; mesh_metrics.py computes pose/mesh errors; prepare_bop.py prepares captures; analyze_candidates.py analyzes saved candidate coverage/ranking; pseudo_reference.py fits/renders references; build_3d_viewer.py writes offline HTML/PLY; replay_capture.py replays captures and writes evidence; replay_network.py compares saved outputs; unittest discovery runs synthetic regression tests. Optional native steps generate/apply reviewed patches, rebuild the library, compile CUDA/TensorRT replay, and run it with a new output directory. Select only the needed steps.
 license: Apache-2.0
 metadata:
   author: Zheng Wang <zhengwang@nvidia.com>
@@ -79,7 +79,7 @@ examples; derived images and tensors can reveal private geometry too.
 
 | Component | Purpose and inputs | Effects |
 | --- | --- | --- |
-| `references/numeric-collection.md` examples | Save exact RGB-D API inputs for later inspection or replay | Create local NPZ captures from provided host arrays; refuse an existing capture file |
+| `references/numeric-collection.md` examples | Capture exact inputs; measure; replay with CAD/models; optionally instrument, build, trace, and replay native tensors; compare outputs; run tests | Separate example commands create local NPZ captures and evidence, write reports/tensors, and optionally apply reviewed patches, build code, or run trusted local inference |
 | `numeric.py` | Inspect one RGB-D NPZ or compare poses/arrays | Read local data; write optional JSON |
 | `mesh_metrics.py` | Pose/mesh distance and discrete symmetry calculations | Shared CPU library; no CLI or replay |
 | `bop_geometry.py` | PLY loading and triangle depth rasterization | Shared CPU library for dataset preparation and rendering |
