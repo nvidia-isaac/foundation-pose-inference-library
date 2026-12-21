@@ -54,8 +54,14 @@ detector/segmenter.
                ▼                      └────────────────┘
  OUTPUT
    pose  4×4 row-major object-to-camera SE(3), translation in meters
-   score confidence of the best hypothesis      (the pose also seeds tracking)
+   score ScoreNet output for the chosen hypothesis
 ```
+
+The diagram shows the default path. [Registration policies](REGISTRATION_POLICY.md)
+can move scoring to the third round and check the candidates against measured
+depth. The selected pose stays in the centered mesh frame through any remaining
+refinement rounds. The final pose seeds tracking and is converted back to the
+original mesh frame for the caller.
 
 ### Track Mode
 
@@ -92,6 +98,12 @@ seed for the next frame.
 
 Track mode runs a single pose, while register mode refines and scores many
 hypotheses in one batch.
+
+With [symmetry stabilization](SYMMETRY.md) enabled, the estimator applies an
+object-local transform to the returned pose after saving the raw seed on the
+GPU. The host chooses the transform only at re-registration and holds it
+fixed between registrations. Each object retains its own last reported pose.
+The optional adjustment adds no GPU operations or stream synchronization.
 
 ## Integration Workflows
 

@@ -22,6 +22,7 @@
 #include "foundation_pose_nvidia/builtin_raster_renderer.hpp"
 #include "foundation_pose_nvidia/exception.hpp"
 #include "pipeline_utils.hpp"
+#include "symmetry.hpp"
 
 namespace foundation_pose_nvidia {
 namespace {
@@ -183,6 +184,21 @@ Mesh reconstructReferenceMesh(std::span<const ModelFreeReferenceView> references
 
 }  // namespace
 
+// Keep the estimator's per-object CPU state with its existing workspace.
+struct FoundationPose::Workspace final : GpuWorkspace {
+  using GpuWorkspace::GpuWorkspace;
+  bool early_selection = false;
+  bool depth_guard = false;
+  detail::SymmetryStabilizer symmetry;
+  Mat4f raw_pose;
+
+  PoseEstimate report(PoseEstimate estimate, bool registration) {
+    raw_pose = estimate.pose;
+    estimate.pose = symmetry.report(raw_pose, registration);
+    return estimate;
+  }
+};
+
 FoundationPose::FoundationPose(PreprocessedMesh mesh,
                                RuntimeOptions runtime_options,
                                Config config)
@@ -213,7 +229,7 @@ FoundationPose::FoundationPose(PreprocessedMesh mesh,
     checkCuda(cudaSetDevice(runtime_options_.device_id), "cudaSetDevice");
   }
   stream_ = std::make_unique<CudaStream>();
-  workspace_ = std::make_unique<GpuWorkspace>(config_, max_hypotheses_);
+  workspace_ = std::make_unique<Workspace>(config_, max_hypotheses_);
   inference_ = std::move(inference_runner);
   renderer_ = std::move(renderer);
 
@@ -309,6 +325,31 @@ void FoundationPose::prepareForBatch(int batch_size) {
   inference_->prepareForBatch(batch_size);
 }
 
+void FoundationPose::setRegistrationPolicy(bool early_selection, bool depth_guard) {
+  if (early_selection && config_.capture_cuda_graph) {
+    throw FoundationPoseError("early_selection is incompatible with capture_cuda_graph");
+  }
+  workspace_->early_selection = early_selection;
+  workspace_->depth_guard = depth_guard;
+}
+
+void FoundationPose::setSymmetryPolicy(std::span<const Mat4f> discrete,
+                                       std::optional<Vec3f> continuous_axis,
+                                       std::optional<Vec3f> axis_point_m) {
+  // Validate before replacing the active policy or clearing its history.
+  workspace_->symmetry = detail::SymmetryStabilizer(discrete, continuous_axis, axis_point_m);
+}
+
+Mat4f FoundationPose::rawPose() const {
+  if (!has_previous_pose_) throw FoundationPoseError("No pose available. Register first.");
+  return workspace_->raw_pose;
+}
+
+void FoundationPose::resetTracking() {
+  has_previous_pose_ = false;
+  workspace_->symmetry.reset();
+}
+
 PoseEstimate FoundationPose::registerFrame(const std::uint8_t* rgb_u8,
                                            const float* depth_m,
                                            const std::uint8_t* mask_u8,
@@ -349,14 +390,27 @@ PoseEstimate FoundationPose::registerFrame(const std::uint8_t* rgb_u8,
   seedPosesFromRotations(*workspace_, active_hypotheses_, stream_->get());
 
   float* poses = workspace_->poses.as<float>();
-  runRefinementLoop(poses, refine_iters, active_hypotheses_, width, height, intrinsics);
+  constexpr int kSelectionRound = 3;
+  const bool early = workspace_->early_selection && active_hypotheses_ > 1 &&
+                     refine_iters > kSelectionRound;
+  const int full_rounds = early ? kSelectionRound : refine_iters;
+  runRefinementLoop(poses, full_rounds, active_hypotheses_, width, height, intrinsics);
 
   prepareNetworkInputs(poses, active_hypotheses_, width, height, intrinsics, 0.1f);
   inference_->enqueueScore(workspace_->network_rendered.as<float>(),
                            workspace_->network_observed.as<float>(),
                            workspace_->scores.as<float>(), active_hypotheses_,
                            stream_->get());
-  selectBestPoseOnDevice(poses, workspace_->scores.as<float>(), active_hypotheses_,
+  const bool select_one = early || (workspace_->depth_guard && active_hypotheses_ > 1);
+  if (select_one) {
+    // Keep the centered pose and its original scorer output together in slot 0.
+    selectRegistrationCandidateOnDevice(*workspace_, active_hypotheses_, width, height,
+                                         mesh_.diameter, config_, workspace_->depth_guard, stream_->get());
+    if (early) {
+      runRefinementLoop(poses, refine_iters - full_rounds, 1, width, height, intrinsics);
+    }
+  }
+  selectBestPoseOnDevice(poses, workspace_->scores.as<float>(), select_one ? 1 : active_hypotheses_,
                          mesh_.center, workspace_->best_result.as<DevicePoseResult>(),
                          stream_->get());
 
@@ -370,10 +424,7 @@ PoseEstimate FoundationPose::registerFrame(const std::uint8_t* rgb_u8,
                             cudaMemcpyDeviceToDevice, stream_->get()),
             "cudaMemcpyAsync previous pose");
   has_previous_pose_ = true;
-  PoseEstimate estimate;
-  estimate.pose = host_result.pose;
-  estimate.score = host_result.score;
-  return estimate;
+  return workspace_->report({host_result.pose, host_result.score}, true);
 }
 
 PoseEstimate FoundationPose::trackFrame(const std::uint8_t* rgb_u8,
@@ -406,7 +457,7 @@ PoseEstimate FoundationPose::trackFrame(const std::uint8_t* rgb_u8,
                          workspace_->best_result.as<DevicePoseResult>(),
                          stream_->get());
   copyPoseOnDevice(poses, workspace_->previous_centered_pose.as<float>(), stream_->get());
-  return readBestResult();
+  return workspace_->report(readBestResult(), false);
 }
 
 void FoundationPose::validateFrame(const std::uint8_t* rgb_u8,

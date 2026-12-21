@@ -46,6 +46,22 @@ class FoundationPose {
 
   void prepareForBatch(int batch_size);
 
+  /// Opt into selection after round three and/or a measured-depth check.
+  /// Both switches default to false. Only affects subsequent registrations.
+  void setRegistrationPolicy(bool early_selection, bool depth_guard);
+
+  /// Replace the optional output symmetries. Transforms and axis points use
+  /// the original object frame in metres. Empty arguments restore raw outputs.
+  void setSymmetryPolicy(std::span<const Mat4f> discrete = {},
+                         std::optional<Vec3f> continuous_axis = std::nullopt,
+                         std::optional<Vec3f> axis_point_m = std::nullopt);
+
+  /// Last unadjusted output in the original mesh frame. Requires a valid track.
+  Mat4f rawPose() const;
+
+  /// Forget the target and its orientation history. Register again before tracking.
+  void resetTracking();
+
   PoseEstimate registerFrame(const std::uint8_t* rgb_u8,
                              const float* depth_m,
                              const std::uint8_t* mask_u8,
@@ -102,7 +118,8 @@ class FoundationPose {
   bool has_previous_pose_ = false;
 
   std::unique_ptr<CudaStream> stream_;
-  std::unique_ptr<GpuWorkspace> workspace_;
+  struct Workspace;
+  std::unique_ptr<Workspace> workspace_;
   DeviceMesh device_mesh_;
   std::unique_ptr<IInferenceRunner> inference_;
   std::unique_ptr<IRenderer> renderer_;

@@ -145,6 +145,16 @@ void applyPoseDeltasOnDevice(float* poses,
                              const Config& config,
                              cudaStream_t stream);
 
+// Compact the selected pose and score into slot zero before any singleton rounds.
+void selectRegistrationCandidateOnDevice(GpuWorkspace& workspace,
+                                         int batch_size,
+                                         int width,
+                                         int height,
+                                         float diameter,
+                                         const Config& config,
+                                         bool depth_guard,
+                                         cudaStream_t stream);
+
 void selectBestPoseOnDevice(const float* poses,
                             const float* scores,
                             int batch_size,

@@ -1,10 +1,13 @@
 # Benchmark (BOP YCB-V)
 
+See [stock versus optional policies](POLICIES.md) for the registration, latency
+and dense tracking comparisons.
+
 ## Dataset
 
 ```bash
-scripts/download_bop_ycbv.sh          # base + models + toolkit (register / one-shot AR)
-scripts/download_bop_ycbv.sh video    # + the full-frame test split for tracking (~15 GB)
+scripts/download_bop_ycbv.sh all      # base + models + sparse test + toolkit
+scripts/download_bop_ycbv.sh video    # alternative for both registration and tracking (~15 GB)
 scripts/download_weights.sh           # ONNX weights into $FP_WEIGHTS_DIR
 ```
 
@@ -37,6 +40,24 @@ frame** (20,738 across the 12 test scenes), which is what frame-to-frame trackin
   --output_dir ./benchmarks/results/register
 ```
 
+### Compare registration policies
+
+Repeat the register command above with the flags below, using a separate
+`--output_dir` for each run. Keep the input split, precision, hypothesis counts
+and engine cache fixed. Resume only in the matching directory. Older
+checkpoints without the recorded settings require a fresh run.
+
+| Flags | Scoring round with five iterations | Remaining refinement |
+| --- | ---: | --- |
+| None | 5 | None |
+| `--early-selection` | 3 | Two rounds on one pose |
+| `--depth-guard` | 5 | None |
+| `--early-selection --depth-guard` | 3 | Two rounds on one pose |
+
+Compare BOP19 AR and the median and p95 in `timing_ycbv_register.json`.
+The estimator setup records both flags. See [policy details](../doc/REGISTRATION_POLICY.md)
+for the replacement rule and limitations.
+
 ## Video (dense) tracking + BOP19 evaluation
 
 Register the first frame of each sequence, then track **every consecutive frame**
@@ -59,6 +80,10 @@ Useful variants:
   cached per precision.
 - **Sparse tracking:** drop `--track-all-frames` to track only the BOP19 keyframes (no
   `video` split needed).
+- **Symmetry stabilization** uses `--stabilize-symmetry` with dense tracking.
+  Add `--re-register-every 30` to repeat the search with a new mask every 30
+  frames. By default, tracking registers only once. Use `--save-trajectories`
+  to [compare jumps and latency](POLICIES.md) across runs.
 - **`--mode both`** runs register then tracking.
 - **Quick subset:** `--scene-ids 48` (single scene) or `--max-targets 75`; smallest
   smoke run: `./run_dev.sh run --rm bench --benchmark --mode register --max-targets 6`.

@@ -6,11 +6,14 @@ from __future__ import annotations
 
 import ctypes as C
 import time
+from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
+from numpy.typing import ArrayLike
 
 from foundation_pose_nvidia.bindings import Config, CreateOptions, FPLibrary, PoseResult, load_library
+from foundation_pose_nvidia.bindings._symmetry import symmetry_policy
 from foundation_pose_nvidia.core.config import RuntimeConfig
 from foundation_pose_nvidia.exceptions import FoundationPoseError
 from foundation_pose_nvidia.core.frame import RgbdFrame
@@ -32,6 +35,7 @@ class Estimator:
         prepare_track_batch: bool = False,
     ):
         self.handle = None
+        self._symmetry_enabled = False
         self._owns_library = library is None
         self.library = library or load_library(print_build_info=True)
         self.lib = self.library.cdll
@@ -84,11 +88,48 @@ class Estimator:
         except BaseException:
             self.close()
             raise
-            
+
 
     @property
     def config(self) -> Config:
         return self._config
+
+    def set_registration_policy(
+        self, *, early_selection: bool = False, depth_guard: bool = False
+    ) -> None:
+        """Replace registration options without changing tracking. Both default to off.
+
+        With multiple poses and more than three passes, early selection ranks
+        after pass three and finishes only the winner. The score is from that
+        ranking. Early selection requires CUDA graph capture to be disabled.
+        The depth guard checks scorer renders against raw depth at ranking time.
+        """
+        self.library.set_registration_policy(self.handle, early_selection, depth_guard)
+
+    def set_symmetry_policy(
+        self,
+        *,
+        enabled: bool = False,
+        symmetry_axes: Sequence[str] = (),
+        symmetry_transforms: ArrayLike = (),
+        continuous_axis: ArrayLike | None = None,
+        axis_point_m: ArrayLike | None = None,
+    ) -> None:
+        """Align equivalent poses on re-registration without changing the tracker.
+
+        Pass one cyclic axis such as ["z_180"] or ["y_full"], or explicit
+        (N, 4, 4) local transforms and/or a continuous axis. Axis points and
+        transform translations are in meters. Call without arguments to disable.
+        """
+        policy = symmetry_policy(
+            enabled, symmetry_axes, symmetry_transforms, continuous_axis, axis_point_m
+        )
+        self.library.set_symmetry_policy(self.handle, policy)
+        self._symmetry_enabled = policy is not None
+
+    def reset_tracking(self) -> None:
+        """Forget the current track but preserve policies. Register again before tracking."""
+        self.library.reset_tracking(self.handle)
 
     def _prepare(self, batch_size: int) -> None:
         err = C.create_string_buffer(4096)
@@ -201,7 +242,7 @@ class Estimator:
         elapsed = time.perf_counter() - start
         if status != 0:
             raise FoundationPoseError(err.value.decode("utf-8"))
-        return PoseEstimate.from_ctypes(result.pose_row_major, result.score, elapsed)
+        return self._estimate(result, elapsed)
 
     def _track_view(self, view: Any, n_refine: int) -> PoseEstimate:
         result = PoseResult()
@@ -220,4 +261,8 @@ class Estimator:
         elapsed = time.perf_counter() - start
         if status != 0:
             raise FoundationPoseError(err.value.decode("utf-8"))
-        return PoseEstimate.from_ctypes(result.pose_row_major, result.score, elapsed)
+        return self._estimate(result, elapsed)
+
+    def _estimate(self, result: PoseResult, elapsed: float) -> PoseEstimate:
+        raw = self.library.get_raw_pose(self.handle) if self._symmetry_enabled else None
+        return PoseEstimate.from_ctypes(result.pose_row_major, result.score, elapsed, raw)

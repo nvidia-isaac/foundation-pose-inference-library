@@ -1,5 +1,49 @@
 # Tests
 
+## Registration policies
+
+The Python tests use a mock C library and run on CPU. The native test requires
+a GPU, the build dependencies and a CUDA driver. It uses a synthetic mesh and
+mock network and renderer outputs, so no weights or datasets are required.
+
+```bash
+python3 -m unittest discover -s tests -p 'test_registration_policy.py'
+cmake -S . -B build -DFOUNDATION_POSE_BUILD_TESTS=ON
+cmake --build build --target test_registration_policy
+ctest --test-dir build -R registration_policy --output-on-failure
+```
+
+## Symmetry stabilization
+
+The CPU tests cover discrete and continuous symmetries, off-center axes, real
+motion between registrations, resets, invalid settings and legacy bindings.
+
+```bash
+python3 -m unittest discover -s tests -p 'test_symmetry_policy.py'
+c++ -std=c++20 -Isrc -Iinclude src/symmetry.cpp tests/test_symmetry.cpp -o /tmp/test_fp_symmetry
+/tmp/test_fp_symmetry
+```
+
+With `FOUNDATION_POSE_BUILD_TESTS=ON`, build and run both native tests with
+`cmake --build build && ctest --test-dir build --output-on-failure`. The
+registration test also exercises all three policies together on a GPU.
+For real inference, set `FP_LIBRARY`, `FP_CAD_PATH` (a millimeter mesh),
+`FP_REFINE_MODEL_PATH`, `FP_SCORE_MODEL_PATH` and `FP_ENGINE_CACHE_DIR`, then run
+`FP_TEST_GPU=1 python3 tests/test_symmetry_policy.py`.
+
+## Benchmark comparisons
+
+The following CPU tests require NumPy and OpenCV. They use small synthetic
+fixtures to check the policy calls, BOP units, dense scheduling, temporal
+metrics, malformed inputs and checkpoint compatibility.
+
+```bash
+python3 -m unittest discover -s tests -p 'test_benchmark_policies.py'
+python3 -m unittest discover -s tests -p 'test_compare_tracking.py'
+```
+
+See the [public comparison protocol](../benchmarks/POLICIES.md) for real data.
+
 ## Smoke test
 
 Quick sanity check that the built library and TensorRT engines work end-to-end:
@@ -8,7 +52,7 @@ Quick sanity check that the built library and TensorRT engines work end-to-end:
 ./run_dev.sh run --rm cli --smoke --mode register \
   --cad /work/data/BOP_datasets/ycbv/models/obj_000001.ply \
   --refine /work/weights/refiner_net.onnx --score /work/weights/score_net.onnx \
-  --cache /work/engine_cache --mesh-unit-scale 1.0
+  --cache /work/engine_cache --mesh-unit-scale 0.001
 ```
 
 Expected output: a scalar score and a valid row-major 4×4 pose.

@@ -88,7 +88,7 @@
  *   if (fp_register_frame(h, &frame, -1, -1, &pose, err, sizeof err) != 0) {
  *     fprintf(stderr, "register failed: %s\n", err); return 1;
  *   }
- *   // pose.pose_row_major is the object-to-camera 4x4 (row-major); pose.score is its confidence.
+ *   // pose.pose_row_major is the object-to-camera 4x4 (row-major) and pose.score is its rank score.
  *
  *   // 5. Track subsequent frames (no mask required).
  *   for (int t = 0; t < num_frames; ++t) {
@@ -110,7 +110,7 @@
  * - **Intrinsics `K`**: `3x3` row-major float32 (`fx, 0, cx, 0, fy, cy, 0, 0, 1`).
  * - **Output pose**: `fp_pose_result_t::pose_row_major`, a `4x4` row-major SE(3)
  *   **object-to-camera** transform (translation in meters). `score` is the ScoreNet
- *   confidence for register; track sets it to `1`.
+ *   output at selection time for register. Track sets it to `1`.
  * - Frame buffers (`rgb_u8`, `depth_m`, `mask_u8`) may be **host or CUDA
  *   device/managed** pointers — the library detects the location via CUDA
  *   unified virtual addressing and copies accordingly (device input avoids the
@@ -261,11 +261,11 @@ typedef struct fp_reference_image_view {
 } fp_reference_image_view_t;
 
 /**
- * @brief Estimator output: the pose and its confidence score.
+ * @brief Estimator output with the selected pose and its ranking score.
  */
 typedef struct fp_pose_result {
   float pose_row_major[16]; /**< 4x4 row-major SE(3) object-to-camera transform (translation in meters). */
-  float score;              /**< ScoreNet confidence (register); track returns `1`. */
+  float score;              /**< Selected candidate's ScoreNet output before any singleton rounds. Track returns `1`. */
 } fp_pose_result_t;
 
 /**
@@ -323,6 +323,61 @@ FP_API int fp_prepare(fp_handle_t* handle,
                       size_t error_buffer_size);
 
 /**
+ * @brief Set optional policies for subsequent registrations on this handle.
+ *
+ * Both switches default to 0. Tracking continues from the final refined pose.
+ * @param[in] handle Estimator handle, including a borrowed group handle.
+ * @param[in] early_selection 1 to score after three full rounds and refine
+ *   only the winner for any remaining rounds. Incompatible with graph capture.
+ * @param[in] depth_guard 1 to allow a better mask and raw-depth match to
+ *   replace a poorly supported winner at scoring time.
+ * @param[out] error_buffer Optional failure message buffer.
+ * @param[in] error_buffer_size Size of the error buffer in bytes.
+ * @return 0 on success. Invalid settings leave the previous policy unchanged.
+ */
+FP_API int fp_set_registration_policy(fp_handle_t* handle,
+                                      int early_selection,
+                                      int depth_guard,
+                                      char* error_buffer,
+                                      size_t error_buffer_size);
+
+/**
+ * @brief Configure output-only symmetry stabilization for one estimator or borrowed group handle.
+ *
+ * On re-registration, report the equivalent pose nearest in orientation to the last
+ * output. Keep that object-local transform fixed during tracking. The raw pose always
+ * seeds the next refinement. A successful call clears output history, preserving the seed.
+ * Pass NULL for all arrays and zero for the count to disable (default).
+ *
+ * @param[in] handle Estimator handle.
+ * @param[in] discrete_row_major Array of count rigid 4x4 transforms in the original
+ *   mesh frame, translations in metres. Identity is implicit. Copied on success.
+ * @param[in] count Number of discrete transforms (0 to 256).
+ * @param[in] continuous_axis Optional nonzero XYZ direction. Continuous rotations
+ *   compose on the left of discrete transforms.
+ * @param[in] axis_point_m Optional XYZ point on the axis in metres. Defaults to the origin.
+ * @param[out] error_buffer Optional failure message buffer.
+ * @param[in] error_buffer_size Size of the error buffer in bytes.
+ * @return 0 on success. Invalid settings leave the previous policy unchanged.
+ */
+FP_API int fp_set_symmetry_policy(fp_handle_t* handle,
+                                  const float* discrete_row_major,
+                                  size_t count,
+                                  const float* continuous_axis,
+                                  const float* axis_point_m,
+                                  char* error_buffer,
+                                  size_t error_buffer_size);
+
+/** Copy the last raw 4x4 pose into 16 host floats. Returns nonzero before registration. */
+FP_API int fp_get_raw_pose(const fp_handle_t* handle,
+                           float* pose_row_major,
+                           char* error_buffer,
+                           size_t error_buffer_size);
+
+/** Clear tracking and output history, keeping policies. Register again before tracking. */
+FP_API int fp_clear_tracking(fp_handle_t* handle, char* error_buffer, size_t error_buffer_size);
+
+/**
  * @brief Destroy an estimator handle and free all its GPU/host resources.
  * @param[in] handle Handle from ::fp_create / ::fp_create_model_free. `NULL` is a no-op.
  */
@@ -332,8 +387,8 @@ FP_API void fp_destroy(fp_handle_t* handle);
  * @brief Register (initial global pose estimate) on one RGB-D frame.
  *
  * Runs the full hypothesis search + refinement + scoring. Requires
- * fp_image_view_t::mask_u8. The result also becomes the seed for subsequent
- * ::fp_track_frame calls.
+ * fp_image_view_t::mask_u8. The raw result seeds subsequent ::fp_track_frame
+ * calls even when ::fp_set_symmetry_policy adjusts the reported pose.
  *
  * @param[in]  handle             Estimator handle.
  * @param[in]  image              RGB-D frame with mask and intrinsics.

@@ -53,6 +53,18 @@ with Estimator(options, config) as est:
     print(result.pose, result.score, result.elapsed_s)
 ```
 
+Before registration, optionally call
+`est.set_registration_policy(early_selection=True, depth_guard=True)`.
+Both settings default to off. See [registration policies](../doc/REGISTRATION_POLICY.md)
+for scoring semantics, multi-object usage and CUDA graph compatibility.
+
+For a part with a known 180° symmetry about local Z, optionally call
+`est.set_symmetry_policy(enabled=True, symmetry_axes=["z_180"])` before the first
+registration. Read `result.pose` for the stabilized output and `result.raw_pose`
+for the estimate used by tracking. Stabilization defaults to off. Call
+`est.reset_tracking()` before registering a different instance. See the
+[symmetry guide](../doc/SYMMETRY.md) for axis points and per-object settings.
+
 `RgbdFrame` buffers may be host numpy arrays **or GPU arrays** exposing
 `__cuda_array_interface__` (torch CUDA tensors, CuPy, Numba) — GPU input skips
 the host-to-device copy and can be mixed per buffer:

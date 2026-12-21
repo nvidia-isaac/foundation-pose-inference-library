@@ -11,6 +11,7 @@
 #include <format>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -21,6 +22,7 @@
 
 #include "foundation_pose_nvidia/foundation_pose.hpp"
 #include "foundation_pose_nvidia/exception.hpp"
+#include "symmetry.hpp"
 
 using foundation_pose_nvidia::CameraIntrinsics;
 using foundation_pose_nvidia::Config;
@@ -30,6 +32,7 @@ using foundation_pose_nvidia::Mat4f;
 using foundation_pose_nvidia::ModelFreeReferenceView;
 using foundation_pose_nvidia::RuntimeOptions;
 using foundation_pose_nvidia::TensorrtPrecision;
+using foundation_pose_nvidia::Vec3f;
 
 struct fp_handle {
   std::unique_ptr<FoundationPose> estimator;
@@ -348,6 +351,85 @@ int fp_prepare(fp_handle_t* handle,
     writeError(error_buffer, error_buffer_size, e.what());
     return 1;
   }
+}
+
+int fp_set_registration_policy(fp_handle_t* handle,
+                               int early_selection,
+                               int depth_guard,
+                               char* error_buffer,
+                               size_t error_buffer_size) {
+  try {
+    if (handle == nullptr || !handle->estimator) {
+      throw FoundationPoseError("Invalid handle");
+    }
+    if ((early_selection != 0 && early_selection != 1) ||
+        (depth_guard != 0 && depth_guard != 1)) {
+      throw FoundationPoseError("Registration policy flags must be 0 or 1");
+    }
+    handle->estimator->setRegistrationPolicy(early_selection != 0, depth_guard != 0);
+    writeError(error_buffer, error_buffer_size, "");
+    return 0;
+  } catch (const std::exception& e) {
+    writeError(error_buffer, error_buffer_size, e.what());
+    return 1;
+  }
+}
+
+int fp_set_symmetry_policy(fp_handle_t* handle,
+                           const float* discrete_row_major,
+                           size_t count,
+                           const float* continuous_axis,
+                           const float* axis_point_m,
+                           char* error_buffer,
+                           size_t error_buffer_size) {
+  try {
+    if (!handle || !handle->estimator) throw FoundationPoseError("Invalid handle");
+    if (count > foundation_pose_nvidia::detail::SymmetryStabilizer::kMaxDiscrete ||
+        (count != 0 && !discrete_row_major)) {
+      throw FoundationPoseError("Expected up to 256 row-major symmetry transforms");
+    }
+    std::vector<Mat4f> discrete(count);
+    for (size_t i = 0; i < count; ++i) {
+      std::copy_n(discrete_row_major + 16 * i, 16, discrete[i].values.begin());
+    }
+    auto xyz = [](const float* v) -> std::optional<Vec3f> {
+      if (!v) return std::nullopt;
+      return Vec3f{v[0], v[1], v[2]};
+    };
+    handle->estimator->setSymmetryPolicy(discrete, xyz(continuous_axis), xyz(axis_point_m));
+    writeError(error_buffer, error_buffer_size, "");
+    return 0;
+  } catch (const std::exception& e) {
+    writeError(error_buffer, error_buffer_size, e.what());
+    return 1;
+  }
+}
+
+int fp_get_raw_pose(const fp_handle_t* handle,
+                    float* pose_row_major,
+                    char* error_buffer,
+                    size_t error_buffer_size) {
+  try {
+    if (!handle || !handle->estimator) throw FoundationPoseError("Invalid handle");
+    if (!pose_row_major) throw FoundationPoseError("A pose output buffer is required");
+    const auto raw = handle->estimator->rawPose();
+    std::copy(raw.values.begin(), raw.values.end(), pose_row_major);
+    writeError(error_buffer, error_buffer_size, "");
+    return 0;
+  } catch (const std::exception& e) {
+    writeError(error_buffer, error_buffer_size, e.what());
+    return 1;
+  }
+}
+
+int fp_clear_tracking(fp_handle_t* handle, char* error_buffer, size_t error_buffer_size) {
+  if (!handle || !handle->estimator) {
+    writeError(error_buffer, error_buffer_size, "Invalid handle");
+    return 1;
+  }
+  handle->estimator->resetTracking();
+  writeError(error_buffer, error_buffer_size, "");
+  return 0;
 }
 
 void fp_destroy(fp_handle_t* handle) {
