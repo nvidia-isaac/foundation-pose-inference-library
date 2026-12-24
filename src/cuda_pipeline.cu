@@ -236,7 +236,7 @@ __global__ void computeBlockStatsKernel(const float* depth,
   }
 }
 
-__global__ void finalizeTranslationKernel(TranslationStats* block_stats,
+__global__ void finalizeTranslationKernel(const TranslationStats* block_stats,
                                           const int* depth_histogram,
                                           int num_blocks,
                                           CameraIntrinsics k,
@@ -252,8 +252,6 @@ __global__ void finalizeTranslationKernel(TranslationStats* block_stats,
     total.count += s.count;
     total.depth_sum += s.depth_sum;
   }
-  // Retain the mask bounds for registration after the per-block reduction.
-  block_stats[0] = total;
   if (total.max_x < total.min_x || total.count <= 0) {
     *translation = make_float3(0.0f, 0.0f, 0.0f);
     return;
@@ -548,79 +546,6 @@ __global__ void applyPoseDeltasKernel(float* poses,
   pose[11] += delta_t[i * 3 + 2] * scale;
 }
 
-// Compare every candidate in the same mask-centered window. Project the
-// samples into the existing scorer renders, which each have a different crop.
-__global__ void depthSupportKernel(const TranslationStats* stats,
-                                   const float* depth,
-                                   const std::uint8_t* mask,
-                                   const float4* boxes,
-                                   const float3* rendered,
-                                   int width,
-                                   int height,
-                                   float tolerance,
-                                   Config config,
-                                   float* support) {
-  constexpr int kSide = 96;
-  constexpr int kMinTargetSamples = 32;
-  const int sample = blockIdx.x;
-  const int tid = threadIdx.x;
-  const float4 box = boxes[sample];
-  if (stats->count == 0 || !(box.z > box.x && box.w > box.y)) {
-    if (tid == 0) {
-      support[sample] = -1.0f;
-    }
-    return;
-  }
-  const float cx = 0.5f * (stats->min_x + stats->max_x);
-  const float cy = 0.5f * (stats->min_y + stats->max_y);
-  const int extent = max(stats->max_x - stats->min_x, stats->max_y - stats->min_y) + 1;
-  // Never count the same sensor pixel multiple times for a tiny mask.
-  const float step = fmaxf(1.0f, 1.30f * extent / kSide);
-  const float sx = config.input_width / fmaxf(box.z - box.x, 1.0f);
-  const float sy = config.input_height / fmaxf(box.w - box.y, 1.0f);
-  int3 counts = make_int3(0, 0, 0);  // measured target, visible model, agreement
-  for (int i = tid; i < kSide * kSide; i += kBlockSize) {
-    const int x = __float2int_rd(cx + 0.5f + (i % kSide - (kSide - 1) * 0.5f) * step);
-    const int y = __float2int_rd(cy + 0.5f + (i / kSide - (kSide - 1) * 0.5f) * step);
-    if (x < 0 || x >= width || y < 0 || y >= height) {
-      continue;
-    }
-    const int pixel = y * width + x;
-    const float measured = depth[pixel];
-    if (!validDepth(measured, config)) {
-      continue;
-    }
-    const bool target = mask[pixel] != 0;
-    counts.x += target;
-    const int u = __float2int_rd((x - box.x) * sx);
-    const int v = __float2int_rd((y - box.y) * sy);
-    if (u < 0 || u >= config.input_width || v < 0 || v >= config.input_height) {
-      continue;
-    }
-    const float z = rendered[(sample * config.input_height + v) * config.input_width + u].z;
-    // Ignore a modeled surface occluded by something closer to the camera.
-    if (validDepth(z, config) && z <= measured + tolerance) {
-      ++counts.y;
-      counts.z += target && fabsf(z - measured) <= tolerance;
-    }
-  }
-  __shared__ int3 sums[kBlockSize];
-  sums[tid] = counts;
-  __syncthreads();
-  for (int stride = kBlockSize / 2; stride > 0; stride >>= 1) {
-    if (tid < stride) {
-      sums[tid].x += sums[tid + stride].x;
-      sums[tid].y += sums[tid + stride].y;
-      sums[tid].z += sums[tid + stride].z;
-    }
-    __syncthreads();
-  }
-  if (tid == 0) {
-    const int3 s = sums[0];
-    support[sample] = s.x >= kMinTargetSamples ? 2.0f * s.z / (s.x + s.y) : -1.0f;
-  }
-}
-
 __device__ int bestScoreIndex(const float* scores, int batch_size) {
   int best = 0;
   float best_score = scores[0];
@@ -634,39 +559,13 @@ __device__ int bestScoreIndex(const float* scores, int batch_size) {
   return best;
 }
 
-__global__ void compactWinnerKernel(float* poses, float* scores, int batch_size,
-                                    const float* support) {
-  constexpr float kKeepWinner = 0.40f;
-  constexpr float kMinSupport = 0.55f;
-  constexpr float kMinGain = 0.25f;
-  constexpr float kNearBest = 0.05f;
-  int winner = bestScoreIndex(scores, batch_size);
-  if (support && support[winner] >= 0.0f && support[winner] < kKeepWinner) {
-    float strongest = support[winner];
-    for (int i = 0; i < batch_size; ++i) {
-      if (isfinite(scores[i])) {
-        strongest = fmaxf(strongest, support[i]);
-      }
-    }
-    // Require a large improvement. Use the neural ranking to resolve close fits.
-    const float threshold = fmaxf(kMinSupport, fmaxf(support[winner] + kMinGain, strongest - kNearBest));
-    int alternative = -1;
-    for (int i = 0; i < batch_size; ++i) {
-      if (support[i] >= threshold && isfinite(scores[i]) &&
-          (alternative < 0 || scores[i] > scores[alternative])) {
-        alternative = i;
-      }
-    }
-    if (alternative >= 0) {
-      winner = alternative;
-    }
+__global__ void extractBestPoseKernel(const float* poses, float* scores, int batch_size,
+                                      float* winner) {
+  const int best = bestScoreIndex(scores, batch_size);
+  for (int i = 0; i < 16; ++i) {
+    winner[i] = poses[best * 16 + i];
   }
-  if (winner != 0) {
-    for (int i = 0; i < 16; ++i) {
-      poses[i] = poses[winner * 16 + i];
-    }
-    scores[0] = scores[winner];
-  }
+  scores[0] = scores[best];
 }
 
 __global__ void selectBestPoseKernel(const float* poses,
@@ -722,6 +621,7 @@ GpuWorkspace::GpuWorkspace(const Config& config, int max_hyp)
   init_translation.allocate(sizeof(float3));
   poses.allocate(static_cast<std::size_t>(max_hypotheses) * 16 * sizeof(float));
   previous_centered_pose.allocate(16 * sizeof(float));
+  early_winner.allocate(16 * sizeof(float));
   crop_boxes.allocate(static_cast<std::size_t>(max_hypotheses) * sizeof(float4));
   rendered_rgb.allocate(static_cast<std::size_t>(max_hypotheses) * crop_pixels *
                         sizeof(float3));
@@ -972,29 +872,10 @@ void applyPoseDeltasOnDevice(float* poses,
   checkCuda(cudaGetLastError(), "applyPoseDeltasKernel");
 }
 
-void selectRegistrationCandidateOnDevice(GpuWorkspace& workspace,
-                                         int batch_size,
-                                         int width,
-                                         int height,
-                                         float diameter,
-                                         const Config& config,
-                                         bool depth_guard,
-                                         cudaStream_t stream) {
-  float* support = nullptr;
-  if (depth_guard) {
-    // The last deltas were already applied. Reuse that storage until the
-    // next refinement, avoiding allocations and device-to-host transfers.
-    support = workspace.delta_translation.as<float>();
-    depthSupportKernel<<<batch_size, kBlockSize, 0, stream>>>(
-        workspace.block_stats.as<TranslationStats>(), workspace.depth_raw.as<float>(),
-        workspace.mask_u8.as<std::uint8_t>(), workspace.crop_boxes.as<float4>(),
-        workspace.rendered_xyz.as<float3>(), width, height,
-        std::max(0.010f, 0.030f * diameter), config, support);
-    checkCuda(cudaGetLastError(), "depthSupportKernel");
-  }
-  compactWinnerKernel<<<1, 1, 0, stream>>>(workspace.poses.as<float>(),
-                                          workspace.scores.as<float>(), batch_size, support);
-  checkCuda(cudaGetLastError(), "compactWinnerKernel");
+void extractBestPoseOnDevice(const float* poses, float* scores, int batch_size,
+                             float* winner, cudaStream_t stream) {
+  extractBestPoseKernel<<<1, 1, 0, stream>>>(poses, scores, batch_size, winner);
+  checkCuda(cudaGetLastError(), "extractBestPoseKernel");
 }
 
 void selectBestPoseOnDevice(const float* poses,

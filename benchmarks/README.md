@@ -1,7 +1,7 @@
 # Benchmark (BOP YCB-V)
 
-See [stock versus optional policies](POLICIES.md) for the registration, latency
-and dense tracking comparisons.
+See [the early selection comparison](POLICIES.md) for a reproducible
+registration and tracking evaluation against stock.
 
 ## Dataset
 
@@ -40,23 +40,13 @@ frame** (20,738 across the 12 test scenes), which is what frame-to-frame trackin
   --output_dir ./benchmarks/results/register
 ```
 
-### Compare registration policies
+### Compare early selection rounds
 
-Repeat the register command above with the flags below, using a separate
-`--output_dir` for each run. Keep the input split, precision, hypothesis counts
-and engine cache fixed. Resume only in the matching directory. Older
-checkpoints without the recorded settings require a fresh run.
-
-| Flags | Scoring round with five iterations | Remaining refinement |
-| --- | ---: | --- |
-| None | 5 | None |
-| `--early-selection` | 3 | Two rounds on one pose |
-| `--depth-guard` | 5 | None |
-| `--early-selection --depth-guard` | 3 | Two rounds on one pose |
-
-Compare BOP19 AR and the median and p95 in `timing_ycbv_register.json`.
-The estimator setup records both flags. See [policy details](../doc/REGISTRATION_POLICY.md)
-for the replacement rule and limitations.
+Repeat the command with `--early-selection` to rank after round three or
+`--early-selection 4` to rank after round four. Omit the flag for the stock
+schedule. Keep the hypothesis budget fixed across runs and use a separate
+`--output_dir` for each. Start a fresh run for checkpoints that lack the new
+settings or predictions. See [early selection](../doc/REGISTRATION_POLICY.md) for score semantics.
 
 ## Video (dense) tracking + BOP19 evaluation
 
@@ -80,10 +70,15 @@ Useful variants:
   cached per precision.
 - **Sparse tracking:** drop `--track-all-frames` to track only the BOP19 keyframes (no
   `video` split needed).
-- **Symmetry stabilization** uses `--stabilize-symmetry` with dense tracking.
-  Add `--re-register-every 30` to repeat the search with a new mask every 30
-  frames. By default, tracking registers only once. Use `--save-trajectories`
-  to [compare jumps and latency](POLICIES.md) across runs.
+- **Repeated registration** uses `--re-register-every 30` to provide a mask
+  on frames 1, 31, 61 and so on. By default the tracker registers once.
+  Use `--save-trajectories` to [compare rotation jumps](POLICIES.md).
+  Both options require consecutive frames starting at frame 1. Without
+  either option, `--track-all-frames` still warns and continues on sparse data.
+- **Same-instance fallback** uses `--mode tracking --track-all-frames` with
+  `--n-refine 5 --early-selection 3 --re-register-every 30 --fallback-rotation-deg 90`.
+  Only refreshes can retry. Save trajectories to count retries and measure
+  registration latency, including the cost of fallback.
 - **`--mode both`** runs register then tracking.
 - **Quick subset:** `--scene-ids 48` (single scene) or `--max-targets 75`; smallest
   smoke run: `./run_dev.sh run --rm bench --benchmark --mode register --max-targets 6`.

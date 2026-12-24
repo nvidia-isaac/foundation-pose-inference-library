@@ -60,7 +60,6 @@ add_library(foundation_pose_nvidia SHARED
   src/foundation_pose.cpp
   src/mesh.cpp
   src/pipeline_utils.cpp
-  src/symmetry.cpp
   src/tensorrt_runner.cu)
 
 target_include_directories(foundation_pose_nvidia
@@ -138,13 +137,8 @@ option(FOUNDATION_POSE_BUILD_TESTS "Build native tests (registration test requir
 if(FOUNDATION_POSE_BUILD_TESTS)
   enable_testing()
   add_executable(test_registration_policy tests/test_registration_policy.cpp)
-  target_include_directories(test_registration_policy PRIVATE src)
   target_link_libraries(test_registration_policy PRIVATE foundation_pose_nvidia CUDA::cudart)
   add_test(NAME registration_policy COMMAND test_registration_policy)
-  add_executable(test_symmetry tests/test_symmetry.cpp)
-  target_include_directories(test_symmetry PRIVATE src)
-  target_link_libraries(test_symmetry PRIVATE foundation_pose_nvidia)
-  add_test(NAME symmetry COMMAND test_symmetry)
 endif()
 
 install(TARGETS foundation_pose_nvidia foundation_pose_nvidia_cli

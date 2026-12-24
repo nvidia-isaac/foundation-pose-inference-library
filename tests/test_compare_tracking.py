@@ -69,6 +69,20 @@ class TestTrackingComparison(unittest.TestCase):
         self.assertAlmostEqual(result["tracking_ms"]["candidate"]["p95"], 4)
         self.assertAlmostEqual(result["tracking_ms"]["paired_delta"]["p50"], -0.5)
 
+    def test_fallback_cost_includes_all_registrations(self):
+        flags = np.array([False, True, False, False, False, False])
+        np.savez(self.new / self.file, **self.data, fallback_used=flags)
+        result = compare(self.root, self.stock, self.new)
+        self.assertEqual(result["groups"]["all"]["candidate_fallbacks"], 1)
+        self.assertEqual(result["groups"]["all"]["refreshes"], 2)
+        self.assertEqual(result["registration_ms"]["samples"], 4)
+        self.assertEqual(result["registration_ms"]["candidate"]["mean"], 1000)
+        self.assertEqual(result["registration_ms"]["stock"]["p95"], 2000)
+        for i in (0, 2):  # Neither the initial seed nor a tracking call can retry.
+            np.savez(self.new / self.file, **self.data, fallback_used=np.arange(6) == i)
+            with self.assertRaisesRegex(ValueError, "fallback"):
+                compare(self.root, self.stock, self.new)
+
     def test_jump_compares_motion_to_ground_truth(self):
         self.gt["2"][1]["cam_R_m2c"] = pose(8)[:3, :3].ravel().tolist()
         self.gt_path.write_text(json.dumps(self.gt))

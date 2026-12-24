@@ -5,16 +5,13 @@
 from __future__ import annotations
 
 import ctypes as C
-from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import numpy as np
-from numpy.typing import ArrayLike
 
 from foundation_pose_nvidia.bindings import CreateOptions, FPLibrary, PoseResult, load_library
-from foundation_pose_nvidia.bindings._symmetry import SymmetryPolicy, symmetry_policy
 from foundation_pose_nvidia.core.frame import RgbdFrame
 
 STATUS_NAMES = {
@@ -40,7 +37,6 @@ class MultiObjectPoseEstimate:
     score: float
     status: int
     status_name: str
-    raw_pose: np.ndarray | None = None  # None for skipped or failed objects.
 
 
 @dataclass
@@ -77,8 +73,7 @@ class MultiObjectEstimator:
         self.objects: list[ObjectSpec] = []
         self.config = None
         self._strings: list[bytes] = []
-        self._pending_policies: dict[str, tuple[bool, bool]] = {}
-        self._symmetries: dict[str, SymmetryPolicy] = {}
+        self._pending_selection_rounds: dict[str, int] = {}
 
     def close(self) -> None:
         group = getattr(self, "group", None)
@@ -91,8 +86,7 @@ class MultiObjectEstimator:
         self.objects = []
         self.config = None
         self._strings = []
-        self._pending_policies.clear()
-        self._symmetries.clear()
+        self._pending_selection_rounds.clear()
 
     def __del__(self) -> None:
         try:
@@ -106,57 +100,28 @@ class MultiObjectEstimator:
     def __exit__(self, *_: object) -> None:
         self.close()
 
-    def set_registration_policy(
-        self, object_name: str, *, early_selection: bool = False, depth_guard: bool = False
-    ) -> None:
-        """Set Estimator registration options for one object by its unique name.
+    def set_early_selection(self, object_name: str, selection_round: int) -> None:
+        """Set the scoring round for one uniquely named object before or after group creation.
 
-        Calls before the first register are applied when the group is created.
-        Pass just the object name to restore the default policy.
+        Zero disables early selection. With multiple hypotheses and
+        0 < selection_round < n_refine, only the winner receives further
+        refinements. Its score comes from the earlier ranking. For example,
+        use round 3 with n_refine=5. Enabling this requires CUDA graph
+        capture to be off.
         """
         if not self.group:
-            FPLibrary.validate_registration_policy(early_selection, depth_guard)
-            if early_selection or depth_guard:
-                self._pending_policies[object_name] = (early_selection, depth_guard)
+            FPLibrary.validate_selection_round(selection_round)
+            if selection_round:
+                self._pending_selection_rounds[object_name] = selection_round
             else:
-                self._pending_policies.pop(object_name, None)
+                self._pending_selection_rounds.pop(object_name, None)
             return
-        self.library.set_registration_policy(
-            self._object_handle(object_name), early_selection, depth_guard
-        )
 
-    def _object_handle(self, object_name: str) -> int:
         indices = [i for i, obj in enumerate(self.objects) if obj.name == object_name]
         if len(indices) != 1:
             raise ValueError(f"Expected exactly one object named {object_name!r}")
-        return self.lib.fp_group_handle(self.group, indices[0])
-
-    def set_symmetry_policy(
-        self,
-        object_name: str,
-        *,
-        enabled: bool = False,
-        symmetry_axes: Sequence[str] = (),
-        symmetry_transforms: ArrayLike = (),
-        continuous_axis: ArrayLike | None = None,
-        axis_point_m: ArrayLike | None = None,
-    ) -> None:
-        """Set output alignment for a uniquely named object before or after registration."""
-        policy = symmetry_policy(
-            enabled, symmetry_axes, symmetry_transforms, continuous_axis, axis_point_m
-        )
-        if self.group:
-            self.library.set_symmetry_policy(self._object_handle(object_name), policy)
-        if policy is None:
-            self._symmetries.pop(object_name, None)
-        else:
-            self._symmetries[object_name] = policy
-
-    def reset_tracking(self, object_name: str) -> None:
-        """Forget a single track without changing policies or other object histories."""
-        if not self.group:
-            raise RuntimeError("reset_tracking requires an existing group")
-        self.library.reset_tracking(self._object_handle(object_name))
+        handle = self.lib.fp_group_handle(self.group, indices[0])
+        self.library.set_early_selection(handle, selection_round)
 
     def _create_group(self, frame: Any, objects: list[ObjectSpec]) -> None:
         if self.group:
@@ -214,23 +179,26 @@ class MultiObjectEstimator:
             size = self.lib.fp_group_size(self.group)
             if size != len(objects):
                 raise RuntimeError(f"fp_group_size returned {size}, expected {len(objects)}")
-            for name, (early, guard) in self._pending_policies.items():
-                self.set_registration_policy(name, early_selection=early, depth_guard=guard)
-            for name, policy in self._symmetries.items():
-                self.library.set_symmetry_policy(self._object_handle(name), policy)
+            for name, selection_round in self._pending_selection_rounds.items():
+                self.set_early_selection(name, selection_round)
             if self.options.prepare:
-                rc = self.lib.fp_group_prepare(self.group, self.config.n_hypotheses, err, len(err))
+                batch = (
+                    self.config.n_hypotheses
+                    if self.options.n_hypotheses <= 0
+                    else self.options.n_hypotheses
+                )
+                rc = self.lib.fp_group_prepare(self.group, batch, err, len(err))
                 if rc != 0:
                     raise RuntimeError(
                         f"fp_group_prepare failed for {rc} object(s): "
                         f"{err.value.decode(errors='replace')}"
                     )
         except BaseException:
-            # A retry must recreate the group and apply all requested policies again.
+            # Keep the requested rounds so a retry can configure a fresh group.
             self.lib.fp_group_destroy(self.group)
             self.group = None
             raise
-        self._pending_policies.clear()
+        self._pending_selection_rounds.clear()
 
     def _pose_estimates_from_ctypes(
         self,
@@ -240,15 +208,12 @@ class MultiObjectEstimator:
         estimates: list[MultiObjectPoseEstimate] = []
         for idx, obj in enumerate(self.objects):
             status = int(statuses[idx])
-            pose = np.asarray(results[idx].pose_row_major, dtype=np.float32).reshape(4, 4).copy()
-            raw = pose if status == 0 else None
-            if status == 0 and obj.name in self._symmetries:
-                raw = self.library.get_raw_pose(self.lib.fp_group_handle(self.group, idx))
             estimates.append(
                 MultiObjectPoseEstimate(
                     object_spec=obj,
-                    pose=pose,
-                    raw_pose=raw,
+                    pose=np.asarray(results[idx].pose_row_major, dtype=np.float32)
+                    .reshape(4, 4)
+                    .copy(),
                     score=float(results[idx].score),
                     status=status,
                     status_name=STATUS_NAMES.get(status, "UNKNOWN"),

@@ -46,22 +46,13 @@ class FoundationPose {
 
   void prepareForBatch(int batch_size);
 
-  /// Opt into selection after round three and/or a measured-depth check.
-  /// Both switches default to false. Only affects subsequent registrations.
-  void setRegistrationPolicy(bool early_selection, bool depth_guard);
+  /// Score all candidates after selection_round refinements, then refine only the winner.
+  /// Zero (default) disables early selection. Positive rounds require CUDA graphs off.
+  /// A single candidate or a round at or beyond n_refine keeps the usual schedule.
+  void setEarlySelection(int selection_round);
 
-  /// Replace the optional output symmetries. Transforms and axis points use
-  /// the original object frame in metres. Empty arguments restore raw outputs.
-  void setSymmetryPolicy(std::span<const Mat4f> discrete = {},
-                         std::optional<Vec3f> continuous_axis = std::nullopt,
-                         std::optional<Vec3f> axis_point_m = std::nullopt);
-
-  /// Last unadjusted output in the original mesh frame. Requires a valid track.
-  Mat4f rawPose() const;
-
-  /// Forget the target and its orientation history. Register again before tracking.
-  void resetTracking();
-
+  /// With early selection, score ranks the candidate before the remaining refinements.
+  /// The final pose seeds tracking. Revalidate any score thresholds when changing rounds.
   PoseEstimate registerFrame(const std::uint8_t* rgb_u8,
                              const float* depth_m,
                              const std::uint8_t* mask_u8,
@@ -70,6 +61,22 @@ class FoundationPose {
                              CameraIntrinsics intrinsics,
                              int n_refine = -1,
                              int n_hypotheses = -1);
+
+  /// For a refresh of the same instance only. With a prior pose and active early
+  /// selection, finish and rescore the full pool if the refined winner differs
+  /// from the last register/track rotation by more than fallback_rotation_deg.
+  /// The threshold must be finite and strictly between 0 and 180 degrees.
+  /// On success, fallback_used reports whether the final score came from a retry.
+  PoseEstimate registerFrameWithFallback(const std::uint8_t* rgb_u8,
+                                         const float* depth_m,
+                                         const std::uint8_t* mask_u8,
+                                         int width,
+                                         int height,
+                                         CameraIntrinsics intrinsics,
+                                         float fallback_rotation_deg,
+                                         int n_refine = -1,
+                                         int n_hypotheses = -1,
+                                         bool* fallback_used = nullptr);
 
   PoseEstimate trackFrame(const std::uint8_t* rgb_u8,
                           const float* depth_m,
@@ -82,6 +89,17 @@ class FoundationPose {
   const Config& config() const { return config_; }
 
  private:
+  PoseEstimate registerFrameImpl(const std::uint8_t* rgb_u8,
+                                 const float* depth_m,
+                                 const std::uint8_t* mask_u8,
+                                 int width,
+                                 int height,
+                                 CameraIntrinsics intrinsics,
+                                 int n_refine,
+                                 int n_hypotheses,
+                                 std::optional<float> fallback_rotation_deg,
+                                 bool* fallback_used);
+
   void validateFrame(const std::uint8_t* rgb_u8,
                      const float* depth_m,
                      const std::uint8_t* mask_u8,
@@ -108,7 +126,7 @@ class FoundationPose {
                               int image_height,
                               CameraIntrinsics intrinsics);
   void destroyRefinementGraph() noexcept;
-  PoseEstimate readBestResult();
+  DevicePoseResult readBestResult();
 
   PreprocessedMesh mesh_;
   RuntimeOptions runtime_options_;
@@ -116,10 +134,10 @@ class FoundationPose {
   int max_hypotheses_ = 0;
   int active_hypotheses_ = 0;
   bool has_previous_pose_ = false;
+  int selection_round_ = 0;
 
   std::unique_ptr<CudaStream> stream_;
-  struct Workspace;
-  std::unique_ptr<Workspace> workspace_;
+  std::unique_ptr<GpuWorkspace> workspace_;
   DeviceMesh device_mesh_;
   std::unique_ptr<IInferenceRunner> inference_;
   std::unique_ptr<IRenderer> renderer_;

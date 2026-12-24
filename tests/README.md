@@ -1,8 +1,8 @@
 # Tests
 
-## Registration policies
+## Early selection
 
-The Python tests use a mock C library and run on CPU. The native test requires
+By default the Python tests use a mock C library and run on CPU. The native test requires
 a GPU, the build dependencies and a CUDA driver. It uses a synthetic mesh and
 mock network and renderer outputs, so no weights or datasets are required.
 
@@ -13,29 +13,24 @@ cmake --build build --target test_registration_policy
 ctest --test-dir build -R registration_policy --output-on-failure
 ```
 
-## Symmetry stabilization
+The native test checks which batches reach RefineNet and ScoreNet, including
+a single hypothesis and calls with too few rounds to select early. It also
+checks ties, score preservation, invalid settings and moving an estimator.
+Fallback tests cover a missing seed, an unchanged orientation, a threshold
+crossed during singleton refinement, rescoring the preserved pool and keeping
+the prior tracking seed when rescoring fails.
 
-The CPU tests cover discrete and continuous symmetries, off-center axes, real
-motion between registrations, resets, invalid settings and legacy bindings.
-
-```bash
-python3 -m unittest discover -s tests -p 'test_symmetry_policy.py'
-c++ -std=c++20 -Isrc -Iinclude src/symmetry.cpp tests/test_symmetry.cpp -o /tmp/test_fp_symmetry
-/tmp/test_fp_symmetry
-```
-
-With `FOUNDATION_POSE_BUILD_TESTS=ON`, build and run both native tests with
-`cmake --build build && ctest --test-dir build --output-on-failure`. The
-registration test also exercises all three policies together on a GPU.
-For real inference, set `FP_LIBRARY`, `FP_CAD_PATH` (a millimeter mesh),
-`FP_REFINE_MODEL_PATH`, `FP_SCORE_MODEL_PATH` and `FP_ENGINE_CACHE_DIR`, then run
-`FP_TEST_GPU=1 python3 tests/test_symmetry_policy.py`.
+To test the bindings with TensorRT, set `FP_LIBRARY`, `FP_CAD_PATH` (a mesh in
+millimeters), `FP_REFINE_MODEL_PATH`, `FP_SCORE_MODEL_PATH` and
+`FP_ENGINE_CACHE_DIR`. Run `FP_TEST_GPU=1 python3 tests/test_registration_policy.py`.
+This compares early selection with three full rounds followed by two
+refinements on the same frame and checks independent per-object settings.
 
 ## Benchmark comparisons
 
 The following CPU tests require NumPy and OpenCV. They use small synthetic
-fixtures to check the policy calls, BOP units, dense scheduling, temporal
-metrics, malformed inputs and checkpoint compatibility.
+fixtures to check the scoring round, dense scheduling, rotation jumps,
+malformed inputs and recovery after an interrupted export.
 
 ```bash
 python3 -m unittest discover -s tests -p 'test_benchmark_policies.py'
@@ -52,7 +47,7 @@ Quick sanity check that the built library and TensorRT engines work end-to-end:
 ./run_dev.sh run --rm cli --smoke --mode register \
   --cad /work/data/BOP_datasets/ycbv/models/obj_000001.ply \
   --refine /work/weights/refiner_net.onnx --score /work/weights/score_net.onnx \
-  --cache /work/engine_cache --mesh-unit-scale 0.001
+  --cache /work/engine_cache --mesh-unit-scale 1.0
 ```
 
 Expected output: a scalar score and a valid row-major 4×4 pose.

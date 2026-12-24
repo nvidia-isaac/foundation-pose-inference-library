@@ -2,14 +2,14 @@
 
 A **low-latency, GPU-resident** runtime for
 [FoundationPose](https://arxiv.org/abs/2312.08344) — 6-DoF object pose **estimation**
-and **tracking** from RGB-D streams. The runtime uses **CUDA** for rendering and
-**TensorRT** for inference. It exposes a **stable C ABI** for integration from any language or framework
+and **tracking** from RGB-D streams. The entire pipeline runs on the GPU with
+**CUDA acceleration and TensorRT-optimized inference**, and is exposed through a
+**stable C ABI** designed for integration from any language or framework
 (C/C++, Python, ROS, Rust, Go, ...). Python bindings are included.
 
 - **Two modalities:** model-based (CAD mesh, OBJ/PLY) and model-free (RGB-D-mask reference views).
 - **Two modes:** `register` (one-shot global pose search) and `track` (frame-to-frame refinement at hundreds of Hz).
-- **Optional registration policies:** [select the winner early or check raw depth](doc/REGISTRATION_POLICY.md) with the same networks and weights.
-- [**Optional symmetry stabilization**](doc/SYMMETRY.md) keeps reported axes consistent across re-registrations while preserving the raw pose used by the tracker. All three policies default to off.
+- [**Early selection**](doc/REGISTRATION_POLICY.md) can reduce registration latency by refining only the winner in the final rounds. A same-instance refresh can optionally finish the full batch on a large rotation change.
 - **Multi-object:** estimate poses for several objects on one shared frame concurrently.
 - **Zero-copy input:** frames can be passed as CPU memory or CUDA device buffers (e.g. PyTorch CUDA tensors).
 - **Selectable inference precision:** TF32 (default), strict FP32, FP16, or BF16 TensorRT engines.

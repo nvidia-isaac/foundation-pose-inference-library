@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Compare rotation jumps and tracking latency in two dense YCB-V benchmark runs."""
+"""Compare rotation jumps, registration latency and tracking latency in two dense YCB-V benchmark runs."""
 
 import argparse
 import json
@@ -51,6 +51,7 @@ def trajectory(path: Path, ids: np.ndarray) -> tuple:
         if not {"pose", "registered", "time_s", "im_id"} <= set(data.files):
             raise ValueError(f"Missing trajectory fields in {path}")
         pose, reg, times = data["pose"], data["registered"], data["time_s"]
+        fallback = data.get("fallback_used", np.zeros(len(ids), dtype=bool))
         actual_ids = data["im_id"]
         if actual_ids.dtype.kind not in "iu" or not np.array_equal(actual_ids, ids):
             raise ValueError(f"Incomplete or unordered frame IDs in {path}")
@@ -62,7 +63,21 @@ def trajectory(path: Path, ids: np.ndarray) -> tuple:
     if (pose.dtype.kind != "f" or pose.shape != (len(ids), 4, 4) or not np.isfinite(pose).all()
             or np.any(pose[:, 2, 3] <= 0) or not np.allclose(pose[:, 3], [0, 0, 0, 1])):
         raise ValueError(f"Invalid object-to-camera poses in {path}")
-    return motion(pose[:, :3, :3]), reg, times[~reg]
+    if (fallback.shape != ids.shape or fallback.dtype != bool or fallback[0]
+            or np.any(fallback & ~reg)):
+        raise ValueError(f"Invalid fallback flags in {path}")
+    return motion(pose[:, :3, :3]), reg, times, int(fallback.sum())
+
+
+def latency(pairs: list[np.ndarray]) -> dict:
+    before, after = np.concatenate(pairs).T * 1000
+    timing = {"samples": len(before)}
+    for label, times in (("stock", before), ("candidate", after), ("paired_delta", after - before)):
+        timing[label] = {
+            "mean": float(times.mean()) if len(times) else None,
+            **{f"p{q}": float(np.percentile(times, q)) if len(times) else None for q in (50, 95, 99)},
+        }
+    return timing
 
 
 def reference(gt: dict, info: dict, ids: np.ndarray, obj: int) -> tuple:
@@ -90,7 +105,7 @@ def compare(bop_path: Path, stock: Path, candidate: Path) -> dict:
         raise ValueError("Stock and candidate selected different targets")
     ycbv = bop_path / "ycbv"
     models = json.loads((ycbv / "models/models_info.json").read_bytes())
-    tracks, pairs, groups = [], [], {}
+    tracks, tracking, registrations, groups = [], [], [], {}
     previous_scene = None
     for (scene, obj), frames in sorted(selected.items()):
         if scene != previous_scene:
@@ -103,16 +118,19 @@ def compare(bop_path: Path, stock: Path, candidate: Path) -> dict:
         ids = np.arange(1, max(frames) + 1)
         truth, eligible = reference(gt, info, ids, obj)
         path = Path("trajectories") / f"{scene:06d}_{obj:06d}.npz"
-        base, reg, t0 = trajectory(stock / path, ids)
-        new, other_reg, t1 = trajectory(candidate / path, ids)
+        base, reg, t0, retries0 = trajectory(stock / path, ids)
+        new, other_reg, t1, retries1 = trajectory(candidate / path, ids)
         if not np.array_equal(reg, other_reg):
             raise ValueError(f"Registration schedules differ for {path}")
-        pairs.append(np.column_stack((t0, t1)))
+        paired = np.column_stack((t0, t1))
+        tracking.append(paired[~reg])
+        registrations.append(paired[reg])
         model = models[str(obj)]
         symmetric = bool(model.get("symmetries_discrete") or model.get("symmetries_continuous"))
         refresh = reg[1:] & eligible
         counts = dict(frames=len(ids), eligible_steps=int(eligible.sum()),
-                      eligible_refreshes=int(refresh.sum()))
+                      eligible_refreshes=int(refresh.sum()), refreshes=int(reg[1:].sum()),
+                      stock_fallbacks=retries0, candidate_fallbacks=retries1)
         for label, steps in (("stock", base), ("candidate", new)):
             jumps = (angle(steps, truth) > 90) & eligible
             counts[f"{label}_over90"] = int(jumps.sum())
@@ -122,11 +140,8 @@ def compare(bop_path: Path, stock: Path, candidate: Path) -> dict:
     for label, flag in (("all", None), ("symmetric", True), ("asymmetric", False)):
         rows = [row for row in tracks if flag is None or row["symmetric"] == flag]
         groups[label] = {"tracks": len(rows), **{k: sum(r[k] for r in rows) for k in count_keys}}
-    before, after = np.concatenate(pairs).T * 1000
-    timing = {"samples": len(before)}
-    for label, times in (("stock", before), ("candidate", after), ("paired_delta", after - before)):
-        timing[label] = {f"p{q}": float(np.percentile(times, q)) if len(times) else None for q in (50, 95)}
-    return dict(groups=groups, tracks=tracks, tracking_ms=timing)
+    return dict(groups=groups, tracks=tracks, tracking_ms=latency(tracking),
+                registration_ms=latency(registrations))
 
 
 def main() -> None:

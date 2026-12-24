@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Benchmark the native FoundationPose library on BOP YCB-V.
+"""Benchmark the NVIDIA wide CUDA/nvdiffrast/TensorRT library on BOP YCB-V.
 
 The script owns dataset I/O in Python and calls the C++ shared library through
 ctypes. That keeps the core estimator linkable from C++ while avoiding a hard
@@ -436,15 +436,9 @@ def load_library(path: Path | None) -> C.CDLL:
     lib.fp_create_model_free.restype = C.c_void_p
     lib.fp_prepare.argtypes = [C.c_void_p, C.c_int, C.c_char_p, C.c_size_t]
     lib.fp_prepare.restype = C.c_int
-    if hasattr(lib, "fp_set_registration_policy"):
-        lib.fp_set_registration_policy.argtypes = [C.c_void_p, C.c_int, C.c_int, C.c_char_p, C.c_size_t]
-        lib.fp_set_registration_policy.restype = C.c_int
-    if hasattr(lib, "fp_set_symmetry_policy"):
-        ptr = C.POINTER(C.c_float)
-        lib.fp_set_symmetry_policy.argtypes = [
-            C.c_void_p, ptr, C.c_size_t, ptr, ptr, C.c_char_p, C.c_size_t
-        ]
-        lib.fp_set_symmetry_policy.restype = C.c_int
+    if hasattr(lib, "fp_set_early_selection"):
+        lib.fp_set_early_selection.argtypes = [C.c_void_p, C.c_int, C.c_char_p, C.c_size_t]
+        lib.fp_set_early_selection.restype = C.c_int
     lib.fp_destroy.argtypes = [C.c_void_p]
     lib.fp_destroy.restype = None
     lib.fp_register_frame.argtypes = [
@@ -457,6 +451,12 @@ def load_library(path: Path | None) -> C.CDLL:
         C.c_size_t,
     ]
     lib.fp_register_frame.restype = C.c_int
+    if hasattr(lib, "fp_register_frame_with_fallback"):
+        lib.fp_register_frame_with_fallback.argtypes = [
+            C.c_void_p, C.POINTER(ImageView), C.c_int, C.c_int, C.c_float,
+            C.POINTER(PoseResult), C.POINTER(C.c_int), C.c_char_p, C.c_size_t,
+        ]
+        lib.fp_register_frame_with_fallback.restype = C.c_int
     lib.fp_track_frame.argtypes = [
         C.c_void_p,
         C.POINTER(ImageView),
@@ -470,8 +470,8 @@ def load_library(path: Path | None) -> C.CDLL:
     lib.fp_synchronize_device.restype = C.c_int
     lib.fp_build_info.argtypes = []
     lib.fp_build_info.restype = C.c_char_p
-    # Older builds hard-code a renderer and precision in their version banner.
-    print(f"Loaded {selected}")
+    print(f"Loaded {selected.resolve()}")
+    print(lib.fp_build_info().decode("utf-8"))
     return lib
 
 
@@ -532,10 +532,8 @@ class Estimator:
         if not self.handle:
             raise RuntimeError(err.value.decode("utf-8"))
         try:
-            if args.early_selection or args.depth_guard:
-                status = lib.fp_set_registration_policy(
-                    self.handle, args.early_selection, args.depth_guard, err, len(err)
-                )
+            if args.early_selection:
+                status = lib.fp_set_early_selection(self.handle, args.early_selection, err, len(err))
                 if status != 0:
                     raise RuntimeError(err.value.decode("utf-8"))
             if args.prepare_estimators:
@@ -554,30 +552,6 @@ class Estimator:
             self.close()
             raise
 
-    def set_symmetry(self, model_info: dict[str, Any]) -> None:
-        """Pass exact BOP symmetries in the original mesh frame to the native tracker."""
-        continuous = model_info.get("symmetries_continuous", [])
-        if len(continuous) > 1:
-            raise ValueError("Only one continuous axis per object is supported")
-        transforms = np.array(model_info.get("symmetries_discrete", []), np.float32).reshape(-1, 4, 4)
-        if not continuous and not len(transforms):
-            return
-        transforms[:, :3, 3] *= 1e-3
-        axis = point = None
-        if continuous:
-            spec = continuous[0]
-            axis = np.array(spec["axis"], np.float32).reshape(3)
-            point = np.array(spec.get("offset", [0, 0, 0]), np.float32).reshape(3) * 1e-3
-        ptr = C.POINTER(C.c_float)
-        err = C.create_string_buffer(4096)
-        status = self.lib.fp_set_symmetry_policy(
-            self.handle, transforms.ctypes.data_as(ptr), len(transforms),
-            axis.ctypes.data_as(ptr) if axis is not None else None,
-            point.ctypes.data_as(ptr) if point is not None else None, err, len(err),
-        )
-        if status != 0:
-            raise RuntimeError(err.value.decode("utf-8"))
-
     def close(self) -> None:
         if self.handle:
             self.lib.fp_destroy(self.handle)
@@ -589,7 +563,10 @@ class Estimator:
     def __exit__(self, *_: object) -> None:
         self.close()
 
-    def register(self, rgb: np.ndarray, depth_m: np.ndarray, mask: np.ndarray, k: np.ndarray, n_refine: int, n_hypotheses: int) -> tuple[np.ndarray, float]:
+    def register(
+        self, rgb: np.ndarray, depth_m: np.ndarray, mask: np.ndarray, k: np.ndarray,
+        n_refine: int, n_hypotheses: int, *, fallback_rotation_deg: float | None = None,
+    ) -> tuple[tuple[np.ndarray, float], float]:
         rgb = np.ascontiguousarray(rgb, dtype=np.uint8)
         depth_m = np.ascontiguousarray(depth_m, dtype=np.float32)
         mask = np.ascontiguousarray(mask, dtype=np.uint8)
@@ -604,21 +581,23 @@ class Estimator:
         )
         result = PoseResult()
         err = C.create_string_buffer(4096)
+        fallback_used = C.c_int()
         self.synchronize()
         start = time.perf_counter()
-        status = self.lib.fp_register_frame(
-            self.handle,
-            C.byref(view),
-            n_refine,
-            n_hypotheses,
-            C.byref(result),
-            err,
-            len(err),
-        )
+        if fallback_rotation_deg is None:
+            status = self.lib.fp_register_frame(
+                self.handle, C.byref(view), n_refine, n_hypotheses, C.byref(result), err, len(err)
+            )
+        else:
+            status = self.lib.fp_register_frame_with_fallback(
+                self.handle, C.byref(view), n_refine, n_hypotheses, fallback_rotation_deg,
+                C.byref(result), C.byref(fallback_used), err, len(err),
+            )
         self.synchronize()
         elapsed = time.perf_counter() - start
         if status != 0:
             raise RuntimeError(err.value.decode("utf-8"))
+        self.last_fallback_used = bool(fallback_used.value)
         pose = np.asarray(result.pose_row_major, dtype=np.float32).reshape(4, 4)
         return (pose, float(result.score)), elapsed
 
@@ -858,6 +837,13 @@ def summarize_timings(
     }
 
 
+def write_json_atomic(path: Path, data: Any) -> None:
+    """Publish complete JSON in one rename, even when replacing a checkpoint."""
+    pending = path.with_suffix(path.suffix + ".tmp")
+    pending.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    pending.replace(path)
+
+
 def write_outputs(
     output_dir: Path,
     csv_name: str,
@@ -870,16 +856,20 @@ def write_outputs(
     mode: str,
 ) -> tuple[Path, Path]:
     output_dir.mkdir(parents=True, exist_ok=True)
+    # One atomic checkpoint owns both predictions and timings. The BOP CSV
+    # is an export that --resume can recreate if interrupted between renames.
+    timing_path = output_dir / timing_name
+    checkpoint = summarize_timings(timings, setup_timings, total_targets, wall, mode)
+    checkpoint["predictions"] = rows
+    write_json_atomic(timing_path, checkpoint)
+
     csv_path = output_dir / csv_name
-    with csv_path.open("w", newline="", encoding="utf-8") as f:
+    pending = csv_path.with_suffix(".csv.tmp")
+    with pending.open("w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=["scene_id", "im_id", "obj_id", "score", "R", "t", "time"])
         writer.writeheader()
         writer.writerows(rows)
-    timing_path = output_dir / timing_name
-    timing_path.write_text(
-        json.dumps(summarize_timings(timings, setup_timings, total_targets, wall, mode), indent=2) + "\n",
-        encoding="utf-8",
-    )
+    pending.replace(csv_path)
     print(f"Wrote {csv_path}")
     print(f"Wrote {timing_path}")
     return csv_path, timing_path
@@ -909,7 +899,7 @@ def print_latency_summary(summary: dict[str, Any], mode: str) -> None:
 def write_selected_targets(output_dir: Path, value: str | None, targets: list[dict[str, Any]]) -> Path:
     path = selected_targets_path(output_dir, value)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(targets, indent=2) + "\n", encoding="utf-8")
+    write_json_atomic(path, targets)
     print(f"Wrote {path}")
     return path
 
@@ -927,12 +917,15 @@ def target_key(target: dict[str, Any]) -> tuple[int, int, int]:
 def benchmark_settings(args: argparse.Namespace) -> dict[str, Any]:
     """Record options that affect pose comparisons and checkpoint compatibility."""
     names = (
-        "early_selection", "depth_guard", "stabilize_symmetry", "re_register_every",
+        "re_register_every", "fallback_rotation_deg",
         "track_all_frames", "save_trajectories", "precision", "n_refine", "n_track_refine", "n_hypotheses",
         "use_symmetry_hypothesis_counts", "mesh_unit_scale", "input_size", "capture_cuda_graph",
         "library", "refine_model_path", "score_model_path", "models_dir",
     )
-    return {name: getattr(args, name) for name in names}
+    settings = {name: getattr(args, name) for name in names}
+    settings["selection_round"] = args.early_selection
+    settings["renderer"] = os.environ.get("FP_RENDERER") or "builtin"
+    return settings
 
 
 def trajectory_path(output_dir: Path, scene_id: int, obj_id: int) -> Path:
@@ -946,35 +939,28 @@ def load_resume_state(
     timing_name: str,
     args: argparse.Namespace,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], dict[tuple[int, int], float], set[tuple[int, int, int]]]:
-    rows: list[dict[str, Any]] = []
-    timings: list[dict[str, Any]] = []
-    setup_timings: list[dict[str, Any]] = []
-    image_times: dict[tuple[int, int], float] = {}
-    completed: set[tuple[int, int, int]] = set()
-
-    csv_path = output_dir / csv_name
-    if csv_path.is_file():
-        with csv_path.open("r", newline="", encoding="utf-8") as f:
-            reader = csv.DictReader(f)
-            for row in reader:
-                rows.append(dict(row))
-                completed.add(target_key(row))
-
     timing_path = output_dir / timing_name
-    if timing_path.is_file():
-        data = read_json(timing_path)
-        for item in data.get("per_frame", []):
-            timings.append(dict(item))
-        for item in data.get("per_setup", []):
-            setup_timings.append(dict(item))
+    if not timing_path.exists():
+        if (output_dir / csv_name).exists():
+            raise ValueError("Missing matching timing checkpoint. Use a fresh --output_dir.")
+        return [], [], [], {}, set()
 
-    if csv_path.exists() != timing_path.exists() or (
-        len(rows) != len(completed) or sorted(map(target_key, timings)) != sorted(completed)
-    ):
-        raise ValueError("Resume requires matching CSV and timing records")
+    data = read_json(timing_path)
+    if "predictions" not in data:
+        raise ValueError("Older checkpoint lacks predictions. Use a fresh --output_dir.")
+    rows = data["predictions"]
+    timings = data["per_frame"]
+    setup_timings = data["per_setup"]
+    completed = set(map(target_key, rows))
+    if (len(rows) != len(completed) or data["completed"] != len(rows)
+            or sorted(map(target_key, timings)) != sorted(completed)):
+        raise ValueError("Resume requires matching predictions and timing records")
     previous = [item for item in setup_timings if item.get("type") == "create_estimator"]
     settings = benchmark_settings(args)
-    if completed and (not previous or any(not settings.items() <= item.items() for item in previous)):
+    # Checkpoints predating the fallback option always have it disabled.
+    if completed and (not previous or any(
+        not settings.items() <= {"fallback_rotation_deg": None, **item}.items() for item in previous
+    )):
         raise ValueError("Missing or different benchmark settings. Use a fresh --output_dir.")
     if completed:
         manifest = selected_targets_path(output_dir, args.selected_targets_path)
@@ -990,6 +976,7 @@ def load_resume_state(
                     completed.difference_update(keys)
             rows = [row for row in rows if target_key(row) in completed]
             timings = [item for item in timings if target_key(item) in completed]
+    image_times: dict[tuple[int, int], float] = {}
     for item in timings:
         key = (int(item["scene_id"]), int(item["im_id"]))
         image_times[key] = image_times.get(key, 0.0) + float(item["time_s"])
@@ -1237,11 +1224,12 @@ def run_dense_tracking_mode(
 
     For each (object, scene) the estimator registers the FIRST frame of the
     sequence, then tracks EVERY consecutive frame (gap = 1) so the pose
-    propagates through real video motion. Only BOP19 keyframe targets enter
-    the result CSV, so scores are directly comparable to
+    propagates through real video motion. Only the BOP19 keyframe targets
+    (`targets`) enter the scored CSV, so results are directly comparable to
     register / sparse tracking at the same eval points and the BOP evaluation
     stays fast. Requires the full-frame split (scripts/download_bop_ycbv.sh
-    test_all). Optional periodic registrations exercise the same track history.
+    test_all) for periodic registration or trajectory export. Otherwise the
+    sparse split still works with a warning.
     """
     csv_name, timing_name = MODE_OUTPUTS["tracking"]
     if args.resume:
@@ -1255,7 +1243,7 @@ def run_dense_tracking_mode(
     initial_completed = len(completed)
     start_wall = time.perf_counter()
     groups = grouped_tracking_targets(targets)
-    model_info = read_json(layout.models_dir / "models_info.json") if args.stabilize_symmetry else {}
+    refreshes = fallback_count = 0
     if args.save_trajectories:
         (output_dir / "trajectories").mkdir(exist_ok=True)
     for group_index, ((obj_id, scene_id), group_targets) in enumerate(groups, start=1):
@@ -1265,10 +1253,19 @@ def run_dense_tracking_mode(
         all_frames = enumerate_scene_frames(layout, scene_id)
         last_eval = max(eval_ims)
         frames = [im for im in all_frames if im <= last_eval]
-        if not frames or frames != list(range(1, last_eval + 1)):
+        require_dense = args.save_trajectories or args.re_register_every > 0
+        if require_dense and (not frames or frames != list(range(1, last_eval + 1))):
             raise ValueError(
                 f"Scene {scene_id} needs consecutive YCB-V frames starting at 1. "
                 "Install the full split with scripts/download_bop_ycbv.sh video."
+            )
+        if not frames:
+            continue
+        if not require_dense and len(frames) <= len(eval_ims) + 1:
+            print(
+                f"[dense-tracking] WARNING scene={scene_id:06d}: only {len(frames)} frames available "
+                f"(<= {len(eval_ims)} eval keyframes) — install the full-frame split "
+                f"(scripts/download_bop_ycbv.sh test_all) for true video tracking."
             )
         print(
             f"[dense-tracking] group {group_index}/{len(groups)} object={obj_id:02d} "
@@ -1285,9 +1282,8 @@ def run_dense_tracking_mode(
         )
         setup_timings.extend(estimator.setup_timings)
         trace = []
+        fallback_flags = np.zeros(len(frames), dtype=bool) if args.fallback_rotation_deg is not None else None
         try:
-            if args.stabilize_symmetry:
-                estimator.set_symmetry(model_info[str(obj_id)])
             for idx, im_id in enumerate(frames):
                 need_seed = idx == 0 or (args.re_register_every > 0 and idx % args.re_register_every == 0)
                 is_eval = im_id in eval_ims
@@ -1296,8 +1292,13 @@ def run_dense_tracking_mode(
                     if mask is None:
                         raise RuntimeError(f"Missing dense-tracking registration mask for scene {scene_id} image {im_id} obj {obj_id}")
                     (pose, score), elapsed = estimator.register(
-                        rgb, depth_m, mask, k, args.n_refine, hypothesis_count_for(args, obj_id)
+                        rgb, depth_m, mask, k, args.n_refine, hypothesis_count_for(args, obj_id),
+                        fallback_rotation_deg=args.fallback_rotation_deg if idx else None,
                     )
+                    if idx and fallback_flags is not None:
+                        fallback_flags[idx] = estimator.last_fallback_used
+                        refreshes += 1
+                        fallback_count += int(estimator.last_fallback_used)
                     timing_type = "tracking_seed_register" if idx == 0 else "re_register"
                 else:
                     # Every intermediate frame updates the tracker state (dense
@@ -1312,13 +1313,21 @@ def run_dense_tracking_mode(
                         # Publish the trace before checkpointing the last keyframe.
                         path = trajectory_path(output_dir, scene_id, obj_id)
                         poses, registered, times = zip(*trace)
-                        np.savez(path, im_id=frames, pose=poses, registered=registered, time_s=times)
+                        pending = path.with_suffix(".tmp")
+                        with pending.open("wb") as stream:
+                            fields = dict(im_id=frames, pose=poses, registered=registered, time_s=times)
+                            if fallback_flags is not None:
+                                fields["fallback_used"] = fallback_flags
+                            np.savez(stream, **fields)
+                        pending.replace(path)
                 if not is_eval:
                     continue
                 key = (scene_id, im_id, obj_id)
                 if key in completed:
                     continue
                 row, timing = make_row(scene_id, im_id, obj_id, score, pose, elapsed, timing_type)
+                if fallback_flags is not None:
+                    timing["fallback_used"] = bool(fallback_flags[idx])
                 rows.append(row)
                 image_times[(scene_id, im_id)] = image_times.get((scene_id, im_id), 0.0) + elapsed
                 timings.append(timing)
@@ -1341,6 +1350,8 @@ def run_dense_tracking_mode(
         finally:
             estimator.close()
 
+    if args.fallback_rotation_deg is not None:
+        print(f"[dense-tracking] fallback used on {fallback_count}/{refreshes} refreshes in this invocation")
     apply_image_times(rows, image_times)
     csv_path, _ = write_outputs(
         output_dir,
@@ -1397,6 +1408,11 @@ def run_bop_evaluations(
 
 
 def run_benchmark(args: argparse.Namespace) -> None:
+    if args.fallback_rotation_deg is not None:
+        if args.mode != "tracking" or not args.track_all_frames or args.re_register_every <= 0:
+            raise ValueError("--fallback-rotation-deg requires --mode tracking --track-all-frames and --re-register-every > 0")
+        if not 0 < args.early_selection < args.n_refine or args.n_hypotheses <= 1:
+            raise ValueError("--fallback-rotation-deg requires --early-selection before the final round and multiple hypotheses")
     _scene_metadata.cache_clear()
     if args.keep_register_estimators_resident:
         args.max_register_estimators = 0
@@ -1415,8 +1431,6 @@ def run_benchmark(args: argparse.Namespace) -> None:
         parse_id_filter(args.image_ids),
         args.max_targets,
     )
-    if not targets:
-        raise ValueError("No YCB-V targets match the selected filters")
     if args.validate_only:
         print(f"Validated {layout.target_count} targets; selected {len(targets)}.")
         return
@@ -1424,7 +1438,9 @@ def run_benchmark(args: argparse.Namespace) -> None:
         raise RuntimeError("Pass --benchmark to run inference, or --validate-only to only validate the dataset.")
     if args.re_register_every < 0:
         raise ValueError("--re-register-every must be nonnegative")
-    if args.stabilize_symmetry or args.re_register_every or args.save_trajectories:
+    if args.re_register_every or args.save_trajectories:
+        if not targets:
+            raise ValueError("No YCB-V targets match the selected filters")
         if args.mode == "register" or not args.track_all_frames:
             raise ValueError("Trajectory options require --mode tracking or both and --track-all-frames")
     manifest = selected_targets_path(output_dir, args.selected_targets_path)
@@ -1447,12 +1463,10 @@ def run_benchmark(args: argparse.Namespace) -> None:
         args.hypothesis_counts_by_obj = {}
 
     lib = load_library(Path(args.library).expanduser().resolve() if args.library else None)
-    if (args.early_selection or args.depth_guard) and not hasattr(lib, "fp_set_registration_policy"):
-        raise RuntimeError("Rebuild the native library to use registration policies")
-    if args.stabilize_symmetry and not (
-        hasattr(lib, "fp_set_symmetry_policy") and hasattr(lib, "fp_get_raw_pose")
-    ):
-        raise RuntimeError("Rebuild the native library to use symmetry stabilization")
+    if args.early_selection and not hasattr(lib, "fp_set_early_selection"):
+        raise RuntimeError("Rebuild the native library to use --early-selection")
+    if args.fallback_rotation_deg is not None and not hasattr(lib, "fp_register_frame_with_fallback"):
+        raise RuntimeError("Rebuild the native library to use --fallback-rotation-deg")
     if args.early_selection and args.capture_cuda_graph:
         raise ValueError("--early-selection requires CUDA graph capture to be disabled")
     print(f"Benchmark settings {benchmark_settings(args)}")
@@ -1481,6 +1495,22 @@ def run_benchmark(args: argparse.Namespace) -> None:
 
     if args.evaluate:
         run_bop_evaluations(args, layout, output_dir, targets_path, csv_paths)
+
+
+def selection_round(value: str) -> int:
+    """Reject non-positive rounds and values that would overflow the native int."""
+    number = int(value)
+    if not 1 <= number <= 2**31 - 1:
+        raise argparse.ArgumentTypeError("ROUND must be a positive 32-bit integer")
+    return number
+
+
+def fallback_angle(value: str) -> float:
+    """Reject invalid angles and those that round to an endpoint in the C API."""
+    angle = C.c_float(float(value)).value
+    if not 0 < angle < 180:
+        raise argparse.ArgumentTypeError("Expected a finite angle strictly between 0 and 180 degrees")
+    return angle
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -1522,14 +1552,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--output_dir", default=str(Path(__file__).resolve().parent / "results"), help="Directory for CSV, timing JSON, selected-target JSON, and evaluator output.")
     parser.add_argument("--precision", choices=["fp32", "tf32", "fp16", "bf16"], default="tf32", help="TensorRT engine precision. fp32 = strict IEEE (best cross-GPU accuracy parity); tf32 is the default.")
     parser.add_argument("--n-refine", dest="n_refine", type=int, default=5, help="Register-mode refinement iterations.")
-    parser.add_argument("--early-selection", action="store_true", help="Score after three full rounds and refine only the winner for the remaining rounds.")
-    parser.add_argument("--depth-guard", action="store_true", help="Check the registered candidates against the mask and raw depth at scoring time.")
+    parser.add_argument("--early-selection", nargs="?", type=selection_round, const=3, default=0, metavar="ROUND",
+                        help="Score after ROUND full refinement passes (3 if omitted), then refine only the winner. Omit the flag to disable.")
     parser.add_argument("--n-track-refine", dest="n_track_refine", type=int, default=2, help="Track-mode refinement iterations.")
     parser.add_argument("--track-all-frames", dest="track_all_frames", action="store_true", help="Video tracking: with --mode tracking, register the first frame of each scene and track EVERY consecutive frame (gap=1), scoring at the BOP19 keyframes. Requires the full-frame split (scripts/download_bop_ycbv.sh test_all).")
-    parser.add_argument("--stabilize-symmetry", action="store_true",
-                        help="Align equivalent outputs on re-registration using BOP model symmetries.")
     parser.add_argument("--re-register-every", type=int, default=0, metavar="N",
                         help="In dense tracking, register with a fresh mask every N frames. Zero seeds once.")
+    parser.add_argument("--fallback-rotation-deg", type=fallback_angle, metavar="DEG",
+                        help="Allow full refinement on same-instance refreshes if the early pose differs "
+                             "from the previous rotation by more than DEG. Requires early selection.")
     parser.add_argument("--save-trajectories", action="store_true",
                         help="Save every dense pose and latency for compare_tracking.py.")
     parser.add_argument("--n-hypotheses", dest="n_hypotheses", type=int, default=252, help="Maximum register hypotheses before optional symmetry-aware capping.")

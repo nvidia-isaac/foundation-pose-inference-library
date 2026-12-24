@@ -10,16 +10,16 @@ import numpy as np
 
 @dataclass(frozen=True)
 class PoseEstimate:
-    """Reported pose and the original tracking estimate, both in the CAD frame."""
+    """Object pose returned by register/track."""
 
     pose: np.ndarray  # 4x4 row-major object-to-camera SE(3), meters
     score: float
     elapsed_s: float
-    raw_pose: np.ndarray | None = None
+    fallback_used: bool = False  # True when registration retried with the full schedule.
 
     @classmethod
     def from_ctypes(
-        cls, pose_row_major, score: float, elapsed_s: float, raw_pose: np.ndarray | None = None
+        cls, pose_row_major, score: float, elapsed_s: float, *, fallback_used: bool = False
     ) -> PoseEstimate:
         pose = np.asarray(pose_row_major, dtype=np.float32).reshape(4, 4).copy()
-        return cls(pose, float(score), float(elapsed_s), pose if raw_pose is None else raw_pose)
+        return cls(pose, float(score), float(elapsed_s), fallback_used=fallback_used)

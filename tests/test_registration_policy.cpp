@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <utility>
@@ -15,7 +16,6 @@
 
 #include "foundation_pose_nvidia/exception.hpp"
 #include "foundation_pose_nvidia/foundation_pose.hpp"
-#include "math_utils.hpp"
 
 namespace {
 namespace fp = foundation_pose_nvidia;
@@ -43,6 +43,9 @@ void expectPose(const fp::PoseEstimate& actual, const fp::PoseEstimate& expected
 struct Runner final : fp::IInferenceRunner {
   std::vector<int> calls;  // Positive batch sizes for refinement, negative for scoring.
   std::array<float, 4> scores{0.1f, 0.8f, 0.9f, 0.2f};
+  const std::array<float, 4> final_scores{0.95f, 0.8f, 0.7f, 0.2f};
+  std::array<float, 3> singleton_turn{};
+  bool fail_rescore = false;
   const std::array<float, 12> shift{0.1f, 0, 0, 0.1f, 0, 0, 0.1f, 0, 0, 0.1f, 0, 0};
 
   void enqueueRefine(const float*, const float*, float* translation, float* rotation,
@@ -51,36 +54,38 @@ struct Runner final : fp::IInferenceRunner {
     const auto bytes = batch * 3 * sizeof(float);
     fp::checkCuda(cudaMemcpyAsync(translation, shift.data(), bytes, cudaMemcpyHostToDevice,
                                   stream), "copy test translation");
-    fp::checkCuda(cudaMemsetAsync(rotation, 0, bytes, stream), "clear test rotation");
+    if (batch == 1) {
+      fp::checkCuda(cudaMemcpyAsync(rotation, singleton_turn.data(), bytes,
+                                    cudaMemcpyHostToDevice, stream), "copy test rotation");
+    } else {
+      fp::checkCuda(cudaMemsetAsync(rotation, 0, bytes, stream), "clear test rotation");
+    }
   }
 
   void enqueueScore(const float*, const float*, float* out, int batch,
                     cudaStream_t stream) override {
     calls.push_back(-batch);
-    fp::checkCuda(cudaMemcpyAsync(out, scores.data(), batch * sizeof(float),
+    const bool rescore = std::count(calls.begin(), calls.end(), -batch) == 2;
+    if (rescore && fail_rescore) throw fp::FoundationPoseError("test rescore failed");
+    const auto& logits = rescore ? final_scores : scores;
+    fp::checkCuda(cudaMemcpyAsync(out, logits.data(), batch * sizeof(float),
                                   cudaMemcpyHostToDevice, stream), "copy test scores");
   }
 };
 
 struct Renderer final : fp::IRenderer {
   explicit Renderer(const fp::Config& config)
-      : pixels(config.input_width * config.input_height),
-        xyz(config.n_hypotheses * pixels, float3{0, 0, 1.3f}) {
-    // Only the runner-up's surface matches the observed plane at one metre.
-    std::fill_n(xyz.begin() + pixels, pixels, float3{0, 0, 1});
-  }
+      : pixels(config.input_width * config.input_height) {}
 
   void render(const fp::DeviceMesh&, const float*, const float*, int batch,
-              fp::CameraIntrinsics, int, int, float3* rgb, float3* out,
+              fp::CameraIntrinsics, int, int, float3* rgb, float3* xyz,
               cudaStream_t stream) override {
     const auto bytes = batch * pixels * sizeof(float3);
     fp::checkCuda(cudaMemsetAsync(rgb, 0, bytes, stream), "clear test RGB");
-    fp::checkCuda(cudaMemcpyAsync(out, xyz.data(), bytes, cudaMemcpyHostToDevice, stream),
-                  "copy test XYZ");
+    fp::checkCuda(cudaMemsetAsync(xyz, 0, bytes, stream), "clear test XYZ");
   }
 
   int pixels;
-  std::vector<float3> xyz;
 };
 
 void testRegistration() {
@@ -95,19 +100,10 @@ void testRegistration() {
   auto runner = std::make_unique<Runner>();
   auto renderer = std::make_unique<Renderer>(config);
   auto& net = *runner;
-  auto& surface = renderer->xyz;
   fp::FoundationPose estimator(model, {}, std::move(runner), std::move(renderer), config);
   const fp::CameraIntrinsics camera{192, 192, 31.5f, 31.5f};
   const std::vector<std::uint8_t> rgb(size * size * 3, 127);
-  std::vector<std::uint8_t> mask(size * size);
-  auto centerMask = [&](int radius) {
-    std::fill(mask.begin(), mask.end(), 0);
-    const int start = size / 2 - radius;
-    for (int y = start; y < start + 2 * radius; ++y) {
-      std::fill_n(mask.begin() + y * size + start, 2 * radius, 255);
-    }
-  };
-  centerMask(16);  // Approximate footprint of the rendered plane.
+  const std::vector<std::uint8_t> mask(size * size, 255);
   const std::vector<float> depth(size * size, 1.0f);
   auto run = [&](int iterations, const std::vector<int>& expected) {
     net.calls.clear();
@@ -120,9 +116,28 @@ void testRegistration() {
   };
 
   const std::vector<int> full{4, 4, 4, 4, 4, -4}, early{4, 4, 4, -4, 1, 1};
+  const std::vector<int> retry{4, 4, 4, -4, 1, 1, 4, 4, -4};
+  bool used = true;
+  auto guarded = [&](float threshold) {
+    net.calls.clear();
+    return estimator.registerFrameWithFallback(rgb.data(), depth.data(), mask.data(), size,
+                                                size, camera, threshold, 5, 4, &used);
+  };
+  for (float invalid : {-1.f, 0.f, 180.f, 181.f, std::numeric_limits<float>::infinity(),
+                        std::numeric_limits<float>::quiet_NaN()}) {
+    expectError([&] { guarded(invalid); }, "invalid fallback threshold accepted");
+    expect(net.calls.empty(), "invalid threshold ran inference");
+  }
+  estimator.setEarlySelection(3);
+  const auto seed = guarded(90);
+  expect(!used && net.calls == early, "first registration should have no fallback");
+  estimator.setEarlySelection(0);
+  used = true;
+  expectPose(guarded(90), seed);
+  expect(!used && net.calls == full, "disabled selection should use stock registration");
   const auto baseline = run(5, full);
   expect(baseline.score == 0.9f, "default registration changed the neural winner");
-  estimator.setRegistrationPolicy(true, false);
+  estimator.setEarlySelection(3);
   net.calls.clear();
   const auto single = estimator.registerFrame(rgb.data(), depth.data(), mask.data(), size,
                                                size, camera, 5, 1);
@@ -137,56 +152,58 @@ void testRegistration() {
   expect(std::abs(selected.pose(0, 3) - three.pose(0, 3) - 0.1f * model.diameter) < 1e-5f,
          "singleton updates were not applied to the selected pose");
 
+  estimator.setEarlySelection(1);
+  expectError([&] { estimator.setEarlySelection(-1); }, "accepted a negative selection round");
+  expectPose(run(5, {4, -4, 1, 1, 1, 1}), baseline);  // Invalid settings leave round one active.
+  estimator.setEarlySelection(4);
+  expectPose(run(5, {4, 4, 4, 4, -4, 1}), baseline);
+
   net.scores[2] = 0.7f;
-  estimator.setRegistrationPolicy(false, false);
+  estimator.setEarlySelection(0);
   const auto alternate = run(5, full);
   net.scores[2] = 0.8f;
-  estimator.setRegistrationPolicy(true, false);
+  estimator.setEarlySelection(3);
   expectPose(run(5, early), alternate);  // First maximum wins a tie.
-  net.scores[2] = 0.9f;
-  estimator.setRegistrationPolicy(false, true);
-  expectPose(run(5, full), alternate);
-  estimator.setRegistrationPolicy(true, true);
-  const auto guarded = run(5, early);
-  expectPose(guarded, alternate);
-  expect(guarded.score == alternate.score, "guard returned the wrong candidate's score");
-  centerMask(2);
-  expectPose(run(5, early), baseline);  // Too few measured target pixels.
-  centerMask(16);
-  // The neural winner explains half the target. Keep it even though the
-  // runner-up explains more: the winner is above the replacement gate.
-  const int pixels = config.input_width * config.input_height;
-  std::fill_n(surface.begin() + 2 * pixels, pixels / 2, float3{0, 0, 1});
-  expectPose(run(5, early), baseline);
-  std::fill(surface.begin(), surface.end(), float3{});
-  expectPose(run(5, early), baseline);  // No rendered support for any pose.
+  net.scores[0] = 1.0f;
+  const auto first = run(5, early);
+  expectPose(first, single);
+  expect(first.score == 1.0f, "winner in slot zero was overwritten");
 
-  // Change the raw winner with both registration policies enabled. The
-  // reported pose stays on the original branch through a zero-step track.
-  const std::array symmetries{
-      fp::detail::multiply(fp::detail::inverseRigid(alternate.pose), baseline.pose)};
-  estimator.setSymmetryPolicy(symmetries);
-  expectPose(run(5, early), baseline);
-  net.scores[2] = 0.7f;
-  const auto aligned = run(5, early);
-  expectPose(aligned, baseline);
-  expect(aligned.score == alternate.score, "alignment changed the score");
-  expectPose({estimator.rawPose()}, alternate);
-  expectError([&] { estimator.setSymmetryPolicy({}, fp::Vec3f{}); }, "accepted zero axis");
-  expectPose(estimator.trackFrame(rgb.data(), depth.data(), size, size, camera, 0), baseline);
-  estimator.setSymmetryPolicy();
-  expectPose(estimator.trackFrame(rgb.data(), depth.data(), size, size, camera, 0), alternate);
-  estimator.resetTracking();
-  expectError([&] { estimator.rawPose(); }, "reset left a stale raw pose");
-  expectError([&] { estimator.trackFrame(rgb.data(), depth.data(), size, size, camera, 0); },
-              "tracking succeeded without a new registration");
-  expectPose(run(5, early), alternate);
+  fp::FoundationPose moved(std::move(estimator));
+  estimator = std::move(moved);
+  expectPose(run(5, early), first);
+
+  // Candidate two is 120 degrees from zero. Full scoring picks the original
+  // slot zero, which must still contain the candidate from the scoring round.
+  net.scores = {0.1f, 0.8f, 0.9f, 0.2f};
+  const auto retried = guarded(90);
+  expect(used && net.calls == retry && retried.score == net.final_scores[0],
+         "fallback did not finish and rescore the original batch");
+  expectPose(retried, first);
+  expectPose(run(5, early), baseline);  // Ordinary registration never retries.
+  expectPose(guarded(0.001f), baseline);
+  expect(!used && net.calls == early, "unchanged orientation triggered fallback");
+
+  // Each singleton step turns about 15 degrees. Only the finished pose
+  // crosses 20 degrees, even though the ranking-round winner is unchanged.
+  net.singleton_turn[2] = 1.f;
+  expectPose(guarded(20), first);
+  expect(used && net.calls == retry, "fallback ignored the final singleton pose");
+  expectPose(estimator.trackFrame(rgb.data(), depth.data(), size, size, camera, 0), first);
+  const auto tracked = estimator.trackFrame(rgb.data(), depth.data(), size, size, camera, 1);
+  net.singleton_turn[2] = 0.f;
+  net.scores[0] = 1.f;
+  net.fail_rescore = true;
+  expectError([&] { guarded(10); }, "fallback did not use the latest tracked pose");
+  expect(net.calls == retry, "failure did not occur during the second scoring pass");
+  expectPose(estimator.trackFrame(rgb.data(), depth.data(), size, size, camera, 0), tracked);
 
   config.capture_cuda_graph = true;
   fp::FoundationPose graph(model, {}, std::make_unique<Runner>(),
                            std::make_unique<Renderer>(config), config);
-  expectError([&] { graph.setRegistrationPolicy(true, false); },
+  expectError([&] { graph.setEarlySelection(3); },
               "early selection accepted CUDA graph capture");
+  graph.setEarlySelection(0);
 }
 }  // namespace
 
