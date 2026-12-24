@@ -53,6 +53,21 @@ with Estimator(options, config) as est:
     print(result.pose, result.score, result.elapsed_s)
 ```
 
+To [select the winner early](../doc/REGISTRATION_POLICY.md), call
+`est.set_early_selection(3)` before `est.register(frame, n_refine=5)`.
+The score comes from round three. Only the winner completes rounds four and
+five, and tracking starts from the final pose. Revalidate score thresholds
+before using them to trigger re-registration. Call `est.set_early_selection(0)`
+to restore the default schedule.
+
+To refresh the same instance on a continuous track, use
+`result = est.register(masked_frame, n_refine=5, fallback_rotation_deg=90)`.
+If the refined winner differs from the previous rotation by more than 90°,
+the estimator finishes the full pool and scores it again. In that case
+`result.fallback_used` is true and the score comes from round five. Omit
+the angle when registering an independent input. Group calls use the
+per-object selection round without this fallback.
+
 `RgbdFrame` buffers may be host numpy arrays **or GPU arrays** exposing
 `__cuda_array_interface__` (torch CUDA tensors, CuPy, Numba) — GPU input skips
 the host-to-device copy and can be mixed per buffer:

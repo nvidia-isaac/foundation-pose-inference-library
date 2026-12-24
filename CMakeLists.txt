@@ -133,6 +133,14 @@ target_compile_options(foundation_pose_nvidia PRIVATE
 add_executable(foundation_pose_nvidia_cli tools/foundation_pose_cli.cpp)
 target_link_libraries(foundation_pose_nvidia_cli PRIVATE foundation_pose_nvidia)
 
+option(FOUNDATION_POSE_BUILD_TESTS "Build native tests (registration test requires a GPU)" OFF)
+if(FOUNDATION_POSE_BUILD_TESTS)
+  enable_testing()
+  add_executable(test_registration_policy tests/test_registration_policy.cpp)
+  target_link_libraries(test_registration_policy PRIVATE foundation_pose_nvidia CUDA::cudart)
+  add_test(NAME registration_policy COMMAND test_registration_policy)
+endif()
+
 install(TARGETS foundation_pose_nvidia foundation_pose_nvidia_cli
   RUNTIME DESTINATION bin
   LIBRARY DESTINATION lib

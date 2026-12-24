@@ -54,8 +54,17 @@ detector/segmenter.
                ▼                      └────────────────┘
  OUTPUT
    pose  4×4 row-major object-to-camera SE(3), translation in meters
-   score confidence of the best hypothesis      (the pose also seeds tracking)
+   score ScoreNet output for the chosen hypothesis
 ```
+
+The diagram shows the default schedule. With [early selection](REGISTRATION_POLICY.md),
+ScoreNet ranks the full pool after the configured number of rounds. RefineNet
+finishes a copy of the winning centered pose in a separate 64-byte GPU buffer.
+An optional same-instance refresh compares that result with the last tracking
+seed. If the angle exceeds the requested threshold, the estimator finishes the
+preserved pool and scores it again. Only the accepted centered pose seeds
+tracking. The caller receives the original mesh-frame pose and the score
+from the ranking that chose it.
 
 ### Track Mode
 

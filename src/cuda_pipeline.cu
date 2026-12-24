@@ -546,11 +546,7 @@ __global__ void applyPoseDeltasKernel(float* poses,
   pose[11] += delta_t[i * 3 + 2] * scale;
 }
 
-__global__ void selectBestPoseKernel(const float* poses,
-                                     const float* scores,
-                                     int batch_size,
-                                     Vec3f center,
-                                     DevicePoseResult* result) {
+__device__ int bestScoreIndex(const float* scores, int batch_size) {
   int best = 0;
   float best_score = scores[0];
   for (int i = 1; i < batch_size; ++i) {
@@ -560,6 +556,24 @@ __global__ void selectBestPoseKernel(const float* poses,
       best = i;
     }
   }
+  return best;
+}
+
+__global__ void extractBestPoseKernel(const float* poses, float* scores, int batch_size,
+                                      float* winner) {
+  const int best = bestScoreIndex(scores, batch_size);
+  for (int i = 0; i < 16; ++i) {
+    winner[i] = poses[best * 16 + i];
+  }
+  scores[0] = scores[best];
+}
+
+__global__ void selectBestPoseKernel(const float* poses,
+                                     const float* scores,
+                                     int batch_size,
+                                     Vec3f center,
+                                     DevicePoseResult* result) {
+  const int best = bestScoreIndex(scores, batch_size);
   const float* src = poses + best * 16;
   float* dst_pose = reinterpret_cast<float*>(&result->pose);
   for (int i = 0; i < 16; ++i) {
@@ -577,7 +591,7 @@ __global__ void selectBestPoseKernel(const float* poses,
                            src[r * 4 + 1] * neg_center[1] +
                            src[r * 4 + 2] * neg_center[2];
   }
-  result->score = best_score;
+  result->score = scores[best];
   result->index = best;
 }
 
@@ -607,6 +621,7 @@ GpuWorkspace::GpuWorkspace(const Config& config, int max_hyp)
   init_translation.allocate(sizeof(float3));
   poses.allocate(static_cast<std::size_t>(max_hypotheses) * 16 * sizeof(float));
   previous_centered_pose.allocate(16 * sizeof(float));
+  early_winner.allocate(16 * sizeof(float));
   crop_boxes.allocate(static_cast<std::size_t>(max_hypotheses) * sizeof(float4));
   rendered_rgb.allocate(static_cast<std::size_t>(max_hypotheses) * crop_pixels *
                         sizeof(float3));
@@ -855,6 +870,12 @@ void applyPoseDeltasOnDevice(float* poses,
   applyPoseDeltasKernel<<<blocks, kBlockSize, 0, stream>>>(
       poses, delta_translation, delta_rotation, batch_size, diameter, config);
   checkCuda(cudaGetLastError(), "applyPoseDeltasKernel");
+}
+
+void extractBestPoseOnDevice(const float* poses, float* scores, int batch_size,
+                             float* winner, cudaStream_t stream) {
+  extractBestPoseKernel<<<1, 1, 0, stream>>>(poses, scores, batch_size, winner);
+  checkCuda(cudaGetLastError(), "extractBestPoseKernel");
 }
 
 void selectBestPoseOnDevice(const float* poses,

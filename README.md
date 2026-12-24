@@ -9,6 +9,7 @@ and **tracking** from RGB-D streams. The entire pipeline runs on the GPU with
 
 - **Two modalities:** model-based (CAD mesh, OBJ/PLY) and model-free (RGB-D-mask reference views).
 - **Two modes:** `register` (one-shot global pose search) and `track` (frame-to-frame refinement at hundreds of Hz).
+- [**Early selection**](doc/REGISTRATION_POLICY.md) can reduce registration latency by refining only the winner in the final rounds. A same-instance refresh can optionally finish the full batch on a large rotation change.
 - **Multi-object:** estimate poses for several objects on one shared frame concurrently.
 - **Zero-copy input:** frames can be passed as CPU memory or CUDA device buffers (e.g. PyTorch CUDA tensors).
 - **Selectable inference precision:** TF32 (default), strict FP32, FP16, or BF16 TensorRT engines.
@@ -31,7 +32,7 @@ An estimator answers two calls: **register** (one-shot global pose search on
 first sight of an object; needs a mask) and **track** (per-frame refinement
 seeded by the previous pose; no mask). Inputs are RGB (`HWC uint8`), depth
 (`HW float32`, meters), and `3×3` intrinsics; the output is a `4×4`
-object-to-camera SE(3) pose plus a confidence score. Frames may live in **CPU
+object-to-camera SE(3) pose plus a ranking score (1 for tracking). Frames may live in **CPU
 memory or CUDA device memory** (auto-detected; GPU input skips the
 host-to-device copy), and multiple objects can be estimated concurrently on one
 shared frame.

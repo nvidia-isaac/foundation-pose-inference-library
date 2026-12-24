@@ -68,6 +68,7 @@ struct GpuWorkspace {
 
   DeviceBuffer poses;
   DeviceBuffer previous_centered_pose;
+  DeviceBuffer early_winner;  // Separate centered pose, so the full pool survives refinement.
   DeviceBuffer crop_boxes;
 
   DeviceBuffer rendered_rgb;
@@ -144,6 +145,10 @@ void applyPoseDeltasOnDevice(float* poses,
                              float diameter,
                              const Config& config,
                              cudaStream_t stream);
+
+// Preserve the pose pool, putting the winning score in scores[0] for singleton refinement.
+void extractBestPoseOnDevice(const float* poses, float* scores, int batch_size,
+                             float* winner, cudaStream_t stream);
 
 void selectBestPoseOnDevice(const float* poses,
                             const float* scores,

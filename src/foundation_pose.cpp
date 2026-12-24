@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
+#include <numbers>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -31,6 +32,23 @@ CameraIntrinsics validateIntrinsics(CameraIntrinsics intrinsics) {
     throw FoundationPoseError("Camera intrinsics must have positive focal lengths");
   }
   return intrinsics;
+}
+
+// Centering the mesh changes translation only. The rotation blocks are directly comparable.
+double rotationDifferenceDeg(const Mat4f& a, const Mat4f& b) {
+  double r[3][3]{};  // Relative rotation a^T b.
+  for (int i = 0; i < 3; ++i) {
+    for (int j = 0; j < 3; ++j) {
+      for (int k = 0; k < 3; ++k) {
+        r[i][j] += static_cast<double>(a(k, i)) * b(k, j);
+      }
+    }
+  }
+  // Use both sine and cosine so float roundoff in the trace cannot turn
+  // identical rotations into a nonzero angle at small thresholds.
+  const double twice_sin = std::hypot(r[2][1] - r[1][2], r[0][2] - r[2][0], r[1][0] - r[0][1]);
+  const double twice_cos = r[0][0] + r[1][1] + r[2][2] - 1.0;
+  return std::atan2(twice_sin, twice_cos) * 180.0 / std::numbers::pi;
 }
 
 bool sameIntrinsics(CameraIntrinsics a, CameraIntrinsics b) {
@@ -242,6 +260,7 @@ FoundationPose::FoundationPose(FoundationPose&& other) noexcept
       max_hypotheses_(std::exchange(other.max_hypotheses_, 0)),
       active_hypotheses_(std::exchange(other.active_hypotheses_, 0)),
       has_previous_pose_(std::exchange(other.has_previous_pose_, false)),
+      selection_round_(std::exchange(other.selection_round_, 0)),
       stream_(std::move(other.stream_)),
       workspace_(std::move(other.workspace_)),
       device_mesh_(std::move(other.device_mesh_)),
@@ -263,6 +282,7 @@ FoundationPose& FoundationPose::operator=(FoundationPose&& other) noexcept {
     max_hypotheses_ = std::exchange(other.max_hypotheses_, 0);
     active_hypotheses_ = std::exchange(other.active_hypotheses_, 0);
     has_previous_pose_ = std::exchange(other.has_previous_pose_, false);
+    selection_round_ = std::exchange(other.selection_round_, 0);
     stream_ = std::move(other.stream_);
     workspace_ = std::move(other.workspace_);
     device_mesh_ = std::move(other.device_mesh_);
@@ -309,6 +329,16 @@ void FoundationPose::prepareForBatch(int batch_size) {
   inference_->prepareForBatch(batch_size);
 }
 
+void FoundationPose::setEarlySelection(int selection_round) {
+  if (selection_round < 0) {
+    throw FoundationPoseError("selection_round must be nonnegative");
+  }
+  if (selection_round > 0 && config_.capture_cuda_graph) {
+    throw FoundationPoseError("Early selection is incompatible with capture_cuda_graph");
+  }
+  selection_round_ = selection_round;
+}
+
 PoseEstimate FoundationPose::registerFrame(const std::uint8_t* rgb_u8,
                                            const float* depth_m,
                                            const std::uint8_t* mask_u8,
@@ -317,6 +347,25 @@ PoseEstimate FoundationPose::registerFrame(const std::uint8_t* rgb_u8,
                                            CameraIntrinsics intrinsics,
                                            int n_refine,
                                            int n_hypotheses) {
+  return registerFrameImpl(rgb_u8, depth_m, mask_u8, width, height, intrinsics,
+                           n_refine, n_hypotheses, std::nullopt, nullptr);
+}
+
+PoseEstimate FoundationPose::registerFrameWithFallback(
+    const std::uint8_t* rgb_u8, const float* depth_m, const std::uint8_t* mask_u8,
+    int width, int height, CameraIntrinsics intrinsics, float fallback_rotation_deg,
+    int n_refine, int n_hypotheses, bool* fallback_used) {
+  if (!(fallback_rotation_deg > 0.0f && fallback_rotation_deg < 180.0f)) {
+    throw FoundationPoseError("fallback_rotation_deg must be strictly between 0 and 180");
+  }
+  return registerFrameImpl(rgb_u8, depth_m, mask_u8, width, height, intrinsics,
+                           n_refine, n_hypotheses, fallback_rotation_deg, fallback_used);
+}
+
+PoseEstimate FoundationPose::registerFrameImpl(
+    const std::uint8_t* rgb_u8, const float* depth_m, const std::uint8_t* mask_u8,
+    int width, int height, CameraIntrinsics intrinsics, int n_refine, int n_hypotheses,
+    std::optional<float> fallback_rotation_deg, bool* fallback_used) {
   validateFrame(rgb_u8, depth_m, mask_u8, width, height, true);
   intrinsics = validateIntrinsics(intrinsics);
   const int refine_iters = n_refine >= 0 ? n_refine : config_.n_refine_iters;
@@ -349,31 +398,57 @@ PoseEstimate FoundationPose::registerFrame(const std::uint8_t* rgb_u8,
   seedPosesFromRotations(*workspace_, active_hypotheses_, stream_->get());
 
   float* poses = workspace_->poses.as<float>();
-  runRefinementLoop(poses, refine_iters, active_hypotheses_, width, height, intrinsics);
+  const bool early = selection_round_ > 0 && selection_round_ < refine_iters &&
+                     active_hypotheses_ > 1;
+  const int full_rounds = early ? selection_round_ : refine_iters;
+  runRefinementLoop(poses, full_rounds, active_hypotheses_, width, height, intrinsics);
 
-  prepareNetworkInputs(poses, active_hypotheses_, width, height, intrinsics, 0.1f);
-  inference_->enqueueScore(workspace_->network_rendered.as<float>(),
-                           workspace_->network_observed.as<float>(),
-                           workspace_->scores.as<float>(), active_hypotheses_,
-                           stream_->get());
-  selectBestPoseOnDevice(poses, workspace_->scores.as<float>(), active_hypotheses_,
-                         mesh_.center, workspace_->best_result.as<DevicePoseResult>(),
-                         stream_->get());
+  float* scores = workspace_->scores.as<float>();
+  auto scoreAll = [&] {
+    prepareNetworkInputs(poses, active_hypotheses_, width, height, intrinsics, 0.1f);
+    inference_->enqueueScore(workspace_->network_rendered.as<float>(),
+                             workspace_->network_observed.as<float>(), scores,
+                             active_hypotheses_, stream_->get());
+  };
+  auto select = [&](const float* candidates, int count) {
+    selectBestPoseOnDevice(candidates, scores, count, mesh_.center,
+                           workspace_->best_result.as<DevicePoseResult>(), stream_->get());
+    return readBestResult();
+  };
 
-  DevicePoseResult host_result;
-  checkCuda(cudaMemcpyAsync(&host_result, workspace_->best_result.data(), sizeof(host_result),
-                            cudaMemcpyDeviceToHost, stream_->get()),
-            "cudaMemcpyAsync best result");
-  stream_->synchronize();
-  checkCuda(cudaMemcpyAsync(workspace_->previous_centered_pose.data(),
-                            poses + host_result.index * 16, 16 * sizeof(float),
-                            cudaMemcpyDeviceToDevice, stream_->get()),
-            "cudaMemcpyAsync previous pose");
+  scoreAll();
+  float* candidates = poses;
+  const bool check_rotation = early && has_previous_pose_ && fallback_rotation_deg.has_value();
+  Mat4f previous;
+  if (early) {
+    // Refine a copy so a retry can resume the entire pool at the selection round.
+    candidates = workspace_->early_winner.as<float>();
+    extractBestPoseOnDevice(poses, scores, active_hypotheses_, candidates, stream_->get());
+    runRefinementLoop(candidates, refine_iters - full_rounds, 1, width, height, intrinsics);
+    if (check_rotation) {
+      checkCuda(cudaMemcpyAsync(previous.values.data(), workspace_->previous_centered_pose.data(),
+                                16 * sizeof(float), cudaMemcpyDeviceToHost, stream_->get()),
+                "read previous centered pose");
+    }
+  }
+
+  auto result = select(candidates, early ? 1 : active_hypotheses_);
+  const bool retry = check_rotation &&
+                     rotationDifferenceDeg(previous, result.pose) > *fallback_rotation_deg;
+  if (retry) {
+    runRefinementLoop(poses, refine_iters - full_rounds, active_hypotheses_,
+                      width, height, intrinsics);
+    scoreAll();
+    candidates = poses;
+    result = select(candidates, active_hypotheses_);
+  }
+
+  // Commit exactly once, even if the full result still differs from the prior pose.
+  copyPoseOnDevice(candidates + result.index * 16,
+                   workspace_->previous_centered_pose.as<float>(), stream_->get());
   has_previous_pose_ = true;
-  PoseEstimate estimate;
-  estimate.pose = host_result.pose;
-  estimate.score = host_result.score;
-  return estimate;
+  if (fallback_used) *fallback_used = retry;
+  return {result.pose, result.score};
 }
 
 PoseEstimate FoundationPose::trackFrame(const std::uint8_t* rgb_u8,
@@ -406,7 +481,8 @@ PoseEstimate FoundationPose::trackFrame(const std::uint8_t* rgb_u8,
                          workspace_->best_result.as<DevicePoseResult>(),
                          stream_->get());
   copyPoseOnDevice(poses, workspace_->previous_centered_pose.as<float>(), stream_->get());
-  return readBestResult();
+  const auto result = readBestResult();
+  return {result.pose, result.score};
 }
 
 void FoundationPose::validateFrame(const std::uint8_t* rgb_u8,
@@ -537,16 +613,13 @@ void FoundationPose::destroyRefinementGraph() noexcept {
   graph_image_height_ = 0;
 }
 
-PoseEstimate FoundationPose::readBestResult() {
+DevicePoseResult FoundationPose::readBestResult() {
   DevicePoseResult result;
   checkCuda(cudaMemcpyAsync(&result, workspace_->best_result.data(), sizeof(result),
                             cudaMemcpyDeviceToHost, stream_->get()),
             "cudaMemcpyAsync best result");
   stream_->synchronize();
-  PoseEstimate estimate;
-  estimate.pose = result.pose;
-  estimate.score = result.score;
-  return estimate;
+  return result;
 }
 
 }  // namespace foundation_pose_nvidia

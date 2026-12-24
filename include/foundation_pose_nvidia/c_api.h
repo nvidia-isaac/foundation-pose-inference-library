@@ -88,7 +88,7 @@
  *   if (fp_register_frame(h, &frame, -1, -1, &pose, err, sizeof err) != 0) {
  *     fprintf(stderr, "register failed: %s\n", err); return 1;
  *   }
- *   // pose.pose_row_major is the object-to-camera 4x4 (row-major); pose.score is its confidence.
+ *   // pose.pose_row_major is the object-to-camera 4x4 (row-major) and pose.score is its rank score.
  *
  *   // 5. Track subsequent frames (no mask required).
  *   for (int t = 0; t < num_frames; ++t) {
@@ -110,7 +110,7 @@
  * - **Intrinsics `K`**: `3x3` row-major float32 (`fx, 0, cx, 0, fy, cy, 0, 0, 1`).
  * - **Output pose**: `fp_pose_result_t::pose_row_major`, a `4x4` row-major SE(3)
  *   **object-to-camera** transform (translation in meters). `score` is the ScoreNet
- *   confidence for register; track sets it to `1`.
+ *   output at selection time for register. Track sets it to `1`.
  * - Frame buffers (`rgb_u8`, `depth_m`, `mask_u8`) may be **host or CUDA
  *   device/managed** pointers — the library detects the location via CUDA
  *   unified virtual addressing and copies accordingly (device input avoids the
@@ -261,11 +261,11 @@ typedef struct fp_reference_image_view {
 } fp_reference_image_view_t;
 
 /**
- * @brief Estimator output: the pose and its confidence score.
+ * @brief Estimator output with the selected pose and its ranking score.
  */
 typedef struct fp_pose_result {
   float pose_row_major[16]; /**< 4x4 row-major SE(3) object-to-camera transform (translation in meters). */
-  float score;              /**< ScoreNet confidence (register); track returns `1`. */
+  float score;              /**< ScoreNet output at selection time, before any further refinement. Track returns `1`. */
 } fp_pose_result_t;
 
 /**
@@ -323,6 +323,27 @@ FP_API int fp_prepare(fp_handle_t* handle,
                       size_t error_buffer_size);
 
 /**
+ * @brief Select the winning registration hypothesis before the last refinement.
+ *
+ * @param[in] handle Estimator handle, including a borrowed group handle.
+ * @param[in] selection_round Number of full refinement rounds before scoring.
+ *   Zero (default) disables early selection. Positive values require CUDA graph
+ *   capture to be off. With one hypothesis or no remaining rounds, the usual
+ *   scoring schedule applies.
+ * @param[out] error_buffer Optional failure message buffer.
+ * @param[in] error_buffer_size Size of the error buffer in bytes.
+ * @return 0 on success. Invalid settings leave the previous round unchanged.
+ *
+ * @warning With early selection, ::fp_register_frame reports the selection-round
+ *   score before further refinement of the winner. Revalidate score thresholds
+ *   when changing the round. See ::fp_register_frame_with_fallback for refreshes.
+ */
+FP_API int fp_set_early_selection(fp_handle_t* handle,
+                                  int selection_round,
+                                  char* error_buffer,
+                                  size_t error_buffer_size);
+
+/**
  * @brief Destroy an estimator handle and free all its GPU/host resources.
  * @param[in] handle Handle from ::fp_create / ::fp_create_model_free. `NULL` is a no-op.
  */
@@ -331,9 +352,9 @@ FP_API void fp_destroy(fp_handle_t* handle);
 /**
  * @brief Register (initial global pose estimate) on one RGB-D frame.
  *
- * Runs the full hypothesis search + refinement + scoring. Requires
- * fp_image_view_t::mask_u8. The result also becomes the seed for subsequent
- * ::fp_track_frame calls.
+ * Requires fp_image_view_t::mask_u8. The final pose seeds subsequent
+ * ::fp_track_frame calls. With ::fp_set_early_selection, the returned score
+ * can come from an earlier refinement round than the returned pose.
  *
  * @param[in]  handle             Estimator handle.
  * @param[in]  image              RGB-D frame with mask and intrinsics.
@@ -351,6 +372,32 @@ FP_API int fp_register_frame(fp_handle_t* handle,
                              fp_pose_result_t* result,
                              char* error_buffer,
                              size_t error_buffer_size);
+
+/**
+ * @brief Re-register the same tracked instance with a per-call rotation threshold.
+ *
+ * Uses the arguments and return convention of ::fp_register_frame. When early
+ * selection is active and a previous pose exists, compare its rotation with
+ * the fully refined early winner. If the difference exceeds the threshold,
+ * finish all remaining rounds on the original pool and accept the final
+ * ScoreNet winner, even if the rotation is still large. Only the accepted
+ * pose seeds tracking. Otherwise the usual registration schedule applies.
+ *
+ * @param[in] fallback_rotation_deg Finite threshold strictly between 0 and 180 degrees.
+ * @param[out] fallback_used Optional. On success, 1 for a full retry and 0 otherwise.
+ * @warning A retry returns a final-round score. Early selection without a retry
+ *   returns the earlier ranking score. Use ::fp_register_frame for independent
+ *   inputs, a new instance or after a break in tracking continuity.
+ */
+FP_API int fp_register_frame_with_fallback(fp_handle_t* handle,
+                                           const fp_image_view_t* image,
+                                           int n_refine,
+                                           int n_hypotheses,
+                                           float fallback_rotation_deg,
+                                           fp_pose_result_t* result,
+                                           int* fallback_used,
+                                           char* error_buffer,
+                                           size_t error_buffer_size);
 
 /**
  * @brief Track (refine from the previous pose) on one RGB-D frame.

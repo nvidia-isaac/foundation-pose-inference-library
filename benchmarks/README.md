@@ -1,10 +1,13 @@
 # Benchmark (BOP YCB-V)
 
+See [the early selection comparison](POLICIES.md) for a reproducible
+registration and tracking evaluation against stock.
+
 ## Dataset
 
 ```bash
-scripts/download_bop_ycbv.sh          # base + models + toolkit (register / one-shot AR)
-scripts/download_bop_ycbv.sh video    # + the full-frame test split for tracking (~15 GB)
+scripts/download_bop_ycbv.sh all      # base + models + sparse test + toolkit
+scripts/download_bop_ycbv.sh video    # alternative for both registration and tracking (~15 GB)
 scripts/download_weights.sh           # ONNX weights into $FP_WEIGHTS_DIR
 ```
 
@@ -37,6 +40,14 @@ frame** (20,738 across the 12 test scenes), which is what frame-to-frame trackin
   --output_dir ./benchmarks/results/register
 ```
 
+### Compare early selection rounds
+
+Repeat the command with `--early-selection` to rank after round three or
+`--early-selection 4` to rank after round four. Omit the flag for the stock
+schedule. Keep the hypothesis budget fixed across runs and use a separate
+`--output_dir` for each. Start a fresh run for checkpoints that lack the new
+settings or predictions. See [early selection](../doc/REGISTRATION_POLICY.md) for score semantics.
+
 ## Video (dense) tracking + BOP19 evaluation
 
 Register the first frame of each sequence, then track **every consecutive frame**
@@ -59,6 +70,15 @@ Useful variants:
   cached per precision.
 - **Sparse tracking:** drop `--track-all-frames` to track only the BOP19 keyframes (no
   `video` split needed).
+- **Repeated registration** uses `--re-register-every 30` to provide a mask
+  on frames 1, 31, 61 and so on. By default the tracker registers once.
+  Use `--save-trajectories` to [compare rotation jumps](POLICIES.md).
+  Both options require consecutive frames starting at frame 1. Without
+  either option, `--track-all-frames` still warns and continues on sparse data.
+- **Same-instance fallback** uses `--mode tracking --track-all-frames` with
+  `--n-refine 5 --early-selection 3 --re-register-every 30 --fallback-rotation-deg 90`.
+  Only refreshes can retry. Save trajectories to count retries and measure
+  registration latency, including the cost of fallback.
 - **`--mode both`** runs register then tracking.
 - **Quick subset:** `--scene-ids 48` (single scene) or `--max-targets 75`; smallest
   smoke run: `./run_dev.sh run --rm bench --benchmark --mode register --max-targets 6`.

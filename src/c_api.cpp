@@ -350,6 +350,23 @@ int fp_prepare(fp_handle_t* handle,
   }
 }
 
+int fp_set_early_selection(fp_handle_t* handle,
+                           int selection_round,
+                           char* error_buffer,
+                           size_t error_buffer_size) {
+  try {
+    if (handle == nullptr || !handle->estimator) {
+      throw FoundationPoseError("Invalid handle");
+    }
+    handle->estimator->setEarlySelection(selection_round);
+    writeError(error_buffer, error_buffer_size, "");
+    return 0;
+  } catch (const std::exception& e) {
+    writeError(error_buffer, error_buffer_size, e.what());
+    return 1;
+  }
+}
+
 void fp_destroy(fp_handle_t* handle) {
   delete handle;
 }
@@ -369,6 +386,34 @@ int fp_register_frame(fp_handle_t* handle,
                     image->rgb_u8, image->depth_m, image->mask_u8, image->width,
                     image->height, makeIntrinsics(*image), n_refine, n_hypotheses),
                 result);
+    writeError(error_buffer, error_buffer_size, "");
+    return 0;
+  } catch (const std::exception& e) {
+    writeError(error_buffer, error_buffer_size, e.what());
+    return 1;
+  }
+}
+
+int fp_register_frame_with_fallback(fp_handle_t* handle,
+                                    const fp_image_view_t* image,
+                                    int n_refine,
+                                    int n_hypotheses,
+                                    float fallback_rotation_deg,
+                                    fp_pose_result_t* result,
+                                    int* fallback_used,
+                                    char* error_buffer,
+                                    size_t error_buffer_size) {
+  try {
+    if (handle == nullptr || !handle->estimator || image == nullptr) {
+      throw FoundationPoseError("Invalid handle or image");
+    }
+    bool retried = false;
+    writeResult(handle->estimator->registerFrameWithFallback(
+                    image->rgb_u8, image->depth_m, image->mask_u8, image->width,
+                    image->height, makeIntrinsics(*image), fallback_rotation_deg,
+                    n_refine, n_hypotheses, &retried),
+                result);
+    if (fallback_used) *fallback_used = retried ? 1 : 0;
     writeError(error_buffer, error_buffer_size, "");
     return 0;
   } catch (const std::exception& e) {

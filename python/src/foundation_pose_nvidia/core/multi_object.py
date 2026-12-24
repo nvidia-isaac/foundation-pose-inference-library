@@ -11,7 +11,7 @@ from typing import Any
 
 import numpy as np
 
-from foundation_pose_nvidia.bindings import CreateOptions, PoseResult, load_library
+from foundation_pose_nvidia.bindings import CreateOptions, FPLibrary, PoseResult, load_library
 from foundation_pose_nvidia.core.frame import RgbdFrame
 
 STATUS_NAMES = {
@@ -73,6 +73,7 @@ class MultiObjectEstimator:
         self.objects: list[ObjectSpec] = []
         self.config = None
         self._strings: list[bytes] = []
+        self._pending_selection_rounds: dict[str, int] = {}
 
     def close(self) -> None:
         group = getattr(self, "group", None)
@@ -85,6 +86,7 @@ class MultiObjectEstimator:
         self.objects = []
         self.config = None
         self._strings = []
+        self._pending_selection_rounds.clear()
 
     def __del__(self) -> None:
         try:
@@ -97,6 +99,29 @@ class MultiObjectEstimator:
 
     def __exit__(self, *_: object) -> None:
         self.close()
+
+    def set_early_selection(self, object_name: str, selection_round: int) -> None:
+        """Set the scoring round for one uniquely named object before or after group creation.
+
+        Zero disables early selection. With multiple hypotheses and
+        0 < selection_round < n_refine, only the winner receives further
+        refinements. Its score comes from the earlier ranking. For example,
+        use round 3 with n_refine=5. Enabling this requires CUDA graph
+        capture to be off.
+        """
+        if not self.group:
+            FPLibrary.validate_selection_round(selection_round)
+            if selection_round:
+                self._pending_selection_rounds[object_name] = selection_round
+            else:
+                self._pending_selection_rounds.pop(object_name, None)
+            return
+
+        indices = [i for i, obj in enumerate(self.objects) if obj.name == object_name]
+        if len(indices) != 1:
+            raise ValueError(f"Expected exactly one object named {object_name!r}")
+        handle = self.lib.fp_group_handle(self.group, indices[0])
+        self.library.set_early_selection(handle, selection_round)
 
     def _create_group(self, frame: Any, objects: list[ObjectSpec]) -> None:
         if self.group:
@@ -150,21 +175,30 @@ class MultiObjectEstimator:
             raise RuntimeError(
                 f"fp_group_create failed: {err.value.decode(errors='replace')}"
             )
-        size = self.lib.fp_group_size(self.group)
-        if size != len(objects):
-            raise RuntimeError(f"fp_group_size returned {size}, expected {len(objects)}")
-        if self.options.prepare:
-            batch = (
-                self.config.n_hypotheses
-                if self.options.n_hypotheses <= 0
-                else self.options.n_hypotheses
-            )
-            rc = self.lib.fp_group_prepare(self.group, batch, err, len(err))
-            if rc != 0:
-                raise RuntimeError(
-                    f"fp_group_prepare failed for {rc} object(s): "
-                    f"{err.value.decode(errors='replace')}"
+        try:
+            size = self.lib.fp_group_size(self.group)
+            if size != len(objects):
+                raise RuntimeError(f"fp_group_size returned {size}, expected {len(objects)}")
+            for name, selection_round in self._pending_selection_rounds.items():
+                self.set_early_selection(name, selection_round)
+            if self.options.prepare:
+                batch = (
+                    self.config.n_hypotheses
+                    if self.options.n_hypotheses <= 0
+                    else self.options.n_hypotheses
                 )
+                rc = self.lib.fp_group_prepare(self.group, batch, err, len(err))
+                if rc != 0:
+                    raise RuntimeError(
+                        f"fp_group_prepare failed for {rc} object(s): "
+                        f"{err.value.decode(errors='replace')}"
+                    )
+        except BaseException:
+            # Keep the requested rounds so a retry can configure a fresh group.
+            self.lib.fp_group_destroy(self.group)
+            self.group = None
+            raise
+        self._pending_selection_rounds.clear()
 
     def _pose_estimates_from_ctypes(
         self,

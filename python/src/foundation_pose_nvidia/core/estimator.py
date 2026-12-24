@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import ctypes as C
 import time
+from numbers import Real
 from typing import Any
 
 import numpy as np
@@ -84,11 +85,22 @@ class Estimator:
         except BaseException:
             self.close()
             raise
-            
 
     @property
     def config(self) -> Config:
         return self._config
+
+    def set_early_selection(self, selection_round: int) -> None:
+        """Rank registration hypotheses after this many rounds. Zero disables early selection.
+
+        Early selection applies when there are multiple hypotheses and
+        0 < selection_round < n_refine. For example, with set_early_selection(3)
+        and n_refine=5, the estimator ranks all poses after three rounds and
+        refines only the winner for two more rounds. It reports the score from
+        round three and seeds tracking with the final pose. Enabling early
+        selection requires CUDA graph capture to be off.
+        """
+        self.library.set_early_selection(self.handle, selection_round)
 
     def _prepare(self, batch_size: int) -> None:
         err = C.create_string_buffer(4096)
@@ -126,16 +138,30 @@ class Estimator:
         *,
         n_refine: int = -1,
         n_hypotheses: int = -1,
+        fallback_rotation_deg: float | None = None,
     ) -> PoseEstimate:
+        """Return the final pose and the ScoreNet output at selection time.
+
+        For re-registration of the same instance, set fallback_rotation_deg
+        strictly between 0 and 180. If the refined early winner differs from
+        the last successful pose by more than this angle, registration retries
+        with the full schedule for this call. Without a previous pose or active
+        early selection, registration proceeds normally.
+
+        A retry sets fallback_used and returns the full-round score. Otherwise
+        early selection reports the score from before the final refinements.
+        Revalidate thresholds used to accept or reject registrations.
+        """
         if isinstance(frame, RgbdFrame):
             if frame.mask is None:
                 raise ValueError("register requires a mask")
-            return self._register_arrays(
-                frame.rgb, frame.depth_m, frame.mask, frame.intrinsics, n_refine, n_hypotheses
-            )
+            rgb, depth_m, mask, intrinsics = frame.rgb, frame.depth_m, frame.mask, frame.intrinsics
         else:
             rgb, depth_m, mask, intrinsics = frame
-            return self._register_arrays(rgb, depth_m, mask, intrinsics, n_refine, n_hypotheses)
+        return self._register_arrays(
+            rgb, depth_m, mask, intrinsics, n_refine, n_hypotheses,
+            fallback_rotation_deg=fallback_rotation_deg,
+        )
 
     def track(
         self,
@@ -158,9 +184,14 @@ class Estimator:
         intrinsics: np.ndarray,
         n_refine: int,
         n_hypotheses: int,
+        *,
+        fallback_rotation_deg: float | None = None,
     ) -> tuple[tuple[np.ndarray, float], float]:
-        """Benchmark-compatible register API (returns ((pose, score), elapsed))."""
-        result = self._register_arrays(rgb, depth_m, mask, intrinsics, n_refine, n_hypotheses)
+        """Return ((pose, score), elapsed). Use register to inspect fallback_used."""
+        result = self._register_arrays(
+            rgb, depth_m, mask, intrinsics, n_refine, n_hypotheses,
+            fallback_rotation_deg=fallback_rotation_deg,
+        )
         return (result.pose, result.score), result.elapsed_s
 
     def track_arrays(
@@ -182,26 +213,45 @@ class Estimator:
         intrinsics: np.ndarray,
         n_refine: int,
         n_hypotheses: int,
+        *,
+        fallback_rotation_deg: float | None = None,
     ) -> PoseEstimate:
+        fallback = None
+        if fallback_rotation_deg is not None:
+            deg = fallback_rotation_deg
+            if isinstance(deg, bool) or not isinstance(deg, Real):
+                raise TypeError("fallback_rotation_deg must be a real number")
+            # A value near a boundary can round to 0 or 180 in the C API.
+            if not 0 < deg < 180 or not 0 < C.c_float(deg).value < 180:
+                raise ValueError("fallback_rotation_deg must be strictly between 0 and 180")
+            fallback = getattr(self.lib, "fp_register_frame_with_fallback", None)
+            if fallback is None:
+                raise FoundationPoseError(
+                    "Update the native library to use fp_register_frame_with_fallback"
+                )
+
         view = RgbdFrame(rgb, depth_m, intrinsics, mask).to_image_view(with_mask=True)
         result = PoseResult()
+        fallback_used = C.c_int()
         err = C.create_string_buffer(4096)
         self.library.synchronize()
         start = time.perf_counter()
-        status = self.lib.fp_register_frame(
-            self.handle,
-            C.byref(view),
-            n_refine,
-            n_hypotheses,
-            C.byref(result),
-            err,
-            len(err),
-        )
+        if fallback is None:
+            status = self.lib.fp_register_frame(
+                self.handle, C.byref(view), n_refine, n_hypotheses, C.byref(result), err, len(err)
+            )
+        else:
+            status = fallback(
+                self.handle, C.byref(view), n_refine, n_hypotheses, fallback_rotation_deg,
+                C.byref(result), C.byref(fallback_used), err, len(err),
+            )
         self.library.synchronize()
         elapsed = time.perf_counter() - start
         if status != 0:
             raise FoundationPoseError(err.value.decode("utf-8"))
-        return PoseEstimate.from_ctypes(result.pose_row_major, result.score, elapsed)
+        return PoseEstimate.from_ctypes(
+            result.pose_row_major, result.score, elapsed, fallback_used=bool(fallback_used.value)
+        )
 
     def _track_view(self, view: Any, n_refine: int) -> PoseEstimate:
         result = PoseResult()
